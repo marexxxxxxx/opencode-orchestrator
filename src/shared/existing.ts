@@ -13,7 +13,7 @@ import { removeResource } from "./ops.ts"
 import { cloneState, normalizeMcpToolPart, opencodeConfigDir, type State } from "./state.ts"
 
 export type ExistingKind = "agent" | "skill" | "tool" | "mcp" | "plugin"
-export type ExistingScope = "system" | "global" | "project" | "compat" | "config" | "tui"
+export type ExistingScope = "system" | "global" | "project" | "config" | "tui"
 export type PermissionEffect = "allow" | "deny" | "ask"
 
 export interface ExistingPermissionRule {
@@ -261,8 +261,16 @@ function nearestScope(paths: ExistingScope[]): ExistingScope {
   if (paths.includes("global")) return "global"
   if (paths.includes("tui")) return "tui"
   if (paths.includes("config")) return "config"
-  if (paths.includes("compat")) return "compat"
   return paths[0] ?? "global"
+}
+
+/**
+ * Claude Code / other-agent compatibility folders (`.claude/`, `.agents/`)
+ * are intentionally out of scope: this tool only manages OpenCode sources.
+ */
+function isOtherAgentPath(target: string): boolean {
+  const parts = path.resolve(target).split(path.sep)
+  return parts.some((part) => part === ".claude" || part === ".agents")
 }
 
 /* ------------------------------------------------------------------ */
@@ -1209,15 +1217,19 @@ function scanSkillRoot(root: string, opts: SkillScanOptions, managedDirs: Set<st
   }
   if (opts.flat) {
     for (const entry of listDir(resolvedRoot).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isFile() || entry.name.startsWith(".") || !entry.name.toLowerCase().endsWith(".md")) continue
-      out.push(buildSkill(path.join(resolvedRoot, entry.name), undefined, { ...opts, flat: true }, managedDirs))
+      const full = path.join(resolvedRoot, entry.name)
+      const fileLike = entry.isFile() || (entry.isSymbolicLink() && isFile(full))
+      if (!fileLike || entry.name.startsWith(".") || !entry.name.toLowerCase().endsWith(".md")) continue
+      out.push(buildSkill(full, undefined, { ...opts, flat: true }, managedDirs))
     }
   }
   const visit = (current: string, depth: number) => {
     if (depth > 6) return
     for (const entry of listDir(current).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isDirectory() || entry.name.startsWith(".") || entry.name === "node_modules") continue
+      if (entry.name.startsWith(".") || entry.name === "node_modules") continue
       const full = path.join(current, entry.name)
+      const directory = entry.isDirectory() || (entry.isSymbolicLink() && isDir(full))
+      if (!directory) continue
       const skillFile = path.join(full, "SKILL.md")
       if (isFile(skillFile)) {
         out.push(buildSkill(skillFile, full, { ...opts, flat: false }, managedDirs))
@@ -1264,11 +1276,7 @@ function scanSkills(configs: LoadedConfig[], state: State, managedDirs: Set<stri
     scanSkillRoot(resolved, { ...opts, rootLabel: opts.rootLabel ?? prettyPath(resolved) }, managedDirs, out)
   }
 
-  // Global compatibility skill folders (OpenCode skips hidden files/dirs inside).
-  const home = os.homedir()
-  for (const dir of [path.join(home, ".claude", "skills"), path.join(home, ".agents", "skills")]) {
-    scanRoot(dir, { scope: "compat", flat: true })
-  }
+  // OpenCode's own global skill folders.
   for (const dir of [path.join(configDir, "skills"), path.join(configDir, "skill")]) {
     scanRoot(dir, { scope: "global", flat: true })
   }
@@ -1276,8 +1284,6 @@ function scanSkills(configs: LoadedConfig[], state: State, managedDirs: Set<stri
     for (const rel of [
       [".opencode", "skills"],
       [".opencode", "skill"],
-      [".claude", "skills"],
-      [".agents", "skills"],
     ]) {
       scanRoot(path.join(dir, ...rel), { scope: "project", flat: true })
     }
@@ -1311,6 +1317,7 @@ function scanSkills(configs: LoadedConfig[], state: State, managedDirs: Set<stri
         continue
       }
       const resolved = resolveFrom(process.cwd(), entry.value)
+      if (isOtherAgentPath(resolved)) continue
       if (!isDir(resolved)) {
         warnings.push(`${prettyPath(config.path)}: skills entry "${entry.value}" is not a readable directory`)
         continue
@@ -2093,10 +2100,8 @@ export function describeRemoval(item: ExistingItem, state?: State): string[] {
     case "skill": {
       if (item.sourceKind === "dir" && item.dir) {
         lines.push(`Delete skill folder ${prettyPath(item.dir)}/`)
-        if (item.scope === "compat") lines.push("This folder is shared with Claude Code / other agents that read the same skills directory.")
       } else if (item.sourceKind === "file") {
         lines.push(`Delete skill file ${prettyPath(item.path)}`)
-        if (item.scope === "compat") lines.push("This file is shared with Claude Code / other agents that read the same skills directory.")
       } else if (item.configRef) {
         editsConfig = true
         lines.push(`Remove catalog URL ${item.path} from ${prettyPath(item.configRef.path)}`)

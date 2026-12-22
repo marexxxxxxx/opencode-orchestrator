@@ -556,7 +556,7 @@ export default Plugin.define({
         case "libraries":
           return "No libraries yet.\n\nPress a to create a library, then add building blocks from the Skills, Tools, MCP and Plugins tabs (l)."
         case "existing":
-          return "Nothing discovered on this system.\n\nOrchestrator scans OpenCode config files, agent folders (agents/agent/modes/mode), skill folders, MCP servers, plugins and tool settings.\n\nPress r to rescan."
+          return "Nothing discovered on this system.\n\nOrchestrator scans OpenCode config files, agent folders (agents/agent/modes/mode), OpenCode skill folders, MCP servers, plugins and tool settings. Claude Code plugins/skills and other-agent compatibility folders are ignored.\n\nPress r to rescan."
         default:
           return ""
       }
@@ -2086,9 +2086,9 @@ export default Plugin.define({
           "LIBRARIES (6): a new · e edit · m manage blocks · t attach whole library to agent · x detach · d delete",
           "INSTALL (7): a or Enter → paste a URL. Auto-detected: SKILL.md, catalog index.json, tool manifest, MCP endpoint, plugin page, agent bundle.",
           "IMPORT (8): a or Enter → paste a share code (ocorch:v1:…), bundle URL or file path.",
-          "EXISTING (9): scans old/pre-existing agents (config + markdown, with system prompts and attached tools/skills/MCP), skills, MCP servers, plugins and tool settings. r rescan · w cleanup wizard · d or Enter → Delete from system (removes files, config entries and Orchestrator state; .bak backups are written).",
+          "EXISTING (9): scans old/pre-existing OpenCode agents (config + markdown, with system prompts and attached tools/skills/MCP), skills, MCP servers, plugins and tool settings. Claude Code plugins/skills and other-agent compatibility folders are ignored. r rescan · w cleanup wizard · d or Enter → Delete from system (removes files, config entries and Orchestrator state; .bak backups are written).",
           "",
-          "FIRST-RUN CLEANUP: opens automatically after install while items are undecided. One item at a time: d delete (confirmed) · k/enter keep · pgup/pgdn scroll · s save & exit (resumes next start) · a keep all · x delete all. Reopen from Existing with w.",
+          "FIRST-RUN CLEANUP: opens automatically after install while OpenCode items are undecided. One item at a time: d delete (confirmed) · k/enter keep · pgup/pgdn scroll · s save & exit (resumes next start) · a keep all · x delete all. Reopen from Existing with w.",
           "",
           "Created agents are registered in OpenCode immediately; attach building blocks to control which skills, tools and MCP servers they may use.",
         ].join("\n"),
@@ -2903,7 +2903,6 @@ export default Plugin.define({
           <Show when={!props.wizard}>
             <text marginTop={1} fg={theme.text.faint} wrapMode="word">
               Press d or Enter → Delete from system to remove this skill from disk (or its catalog entry from the config).
-              {skill().scope === "compat" ? " This folder is shared with Claude Code / other agents." : ""}
             </text>
           </Show>
         </box>
@@ -3325,7 +3324,7 @@ export default Plugin.define({
               <text fg={theme.text.action.primary.base} attributes={1}>
                 ◆ AGENT ORCHESTRATOR
               </text>
-              <text fg={theme.text.muted}>first-run cleanup · delete or keep existing items</text>
+              <text fg={theme.text.muted}>first-run cleanup · OpenCode only · delete or keep existing items</text>
             </box>
             <Show
               when={!busy()}

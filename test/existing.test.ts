@@ -106,6 +106,7 @@ before(() => {
   process.env.HOME = home
   process.env.XDG_CONFIG_HOME = path.join(root, "config")
   fs.mkdirSync(path.join(home, ".claude", "skills", "claude-skill"), { recursive: true })
+  fs.mkdirSync(path.join(home, ".agents", "skills", "agents-skill"), { recursive: true })
   fs.mkdirSync(projectDir, { recursive: true })
   process.chdir(projectDir)
 
@@ -147,7 +148,7 @@ before(() => {
   "tools": { "github*": true, "old_tool": false },
   "plugins": ["opencode-foo", { "package": "./plugins/local-plugin" }],
   "plugin": [["@vectorize-io/opencode-hindsight", { "autoRecall": true }]],
-  "skills": ["./team-skills", "https://example.com/skills/"],
+  "skills": ["./team-skills", "~/.claude/skills", "https://example.com/skills/"],
 }
 `,
   )
@@ -218,6 +219,16 @@ Claude body.
 `,
   )
   write(
+    path.join(home, ".agents", "skills", "agents-skill", "SKILL.md"),
+    `---
+name: Agents Skill
+description: Other agent compatibility skill
+---
+
+Agents skill body.
+`,
+  )
+  write(
     path.join(projectDir, ".opencode", "skills", "project-skill", "SKILL.md"),
     `---
 name: Project Skill
@@ -225,6 +236,26 @@ description: Project scoped
 ---
 
 Project body.
+`,
+  )
+  write(
+    path.join(projectDir, ".claude", "skills", "claude-project-skill", "SKILL.md"),
+    `---
+name: Claude Project Skill
+description: Project Claude Code skill must be ignored
+---
+
+Claude project body.
+`,
+  )
+  write(
+    path.join(projectDir, ".agents", "skills", "agents-project-skill", "SKILL.md"),
+    `---
+name: Agents Project Skill
+description: Project agents skill must be ignored
+---
+
+Agents project body.
 `,
   )
   write(
@@ -343,8 +374,12 @@ test("scan discovers skills, MCP servers, plugins and tools from all sources", (
 
   const skills = result.items.filter((item): item is ExistingSkill => item.kind === "skill")
   const skillIds = skills.map((skill) => skill.id)
-  for (const id of ["my-skill", "flat-skill", "claude-skill", "project-skill", "team-skill"]) {
+  for (const id of ["my-skill", "flat-skill", "project-skill", "team-skill"]) {
     assert.ok(skillIds.includes(id), `missing skill ${id}`)
+  }
+  // Claude Code / other-agent compatibility folders and configured compat paths are ignored.
+  for (const ignored of ["claude-skill", "agents-skill", "claude-project-skill", "agents-project-skill"]) {
+    assert.equal(skillIds.includes(ignored), false, `must ignore non-OpenCode skill ${ignored}`)
   }
   const mySkill = skills.find((skill) => skill.id === "my-skill")!
   assert.equal(mySkill.sourceKind, "dir")
@@ -355,15 +390,13 @@ test("scan discovers skills, MCP servers, plugins and tools from all sources", (
   assert.equal(flat.sourceKind, "file")
   assert.equal(flat.autoinvoke, false)
   assert.equal(flat.managed, false)
-  const claude = skills.find((skill) => skill.id === "claude-skill")!
-  assert.equal(claude.scope, "compat")
   const project = skills.find((skill) => skill.id === "project-skill")!
   assert.equal(project.scope, "project")
   const team = skills.find((skill) => skill.id === "team-skill")!
   assert.equal(team.scope, "config")
   const catalog = skills.find((skill) => skill.sourceKind === "catalog-url")!
   assert.equal(catalog.path, "https://example.com/skills/")
-  assert.deepEqual(catalog.configRef?.pointer, ["skills", 1])
+  assert.deepEqual(catalog.configRef?.pointer, ["skills", 2])
 
   const mcp = result.items.filter((item): item is ExistingMcp => item.kind === "mcp")
   const byMcp = new Map(mcp.map((server) => [server.name, server]))
@@ -448,12 +481,7 @@ test("removeExisting deletes files, config entries, Orchestrator blocks and writ
   const parsedAfterCatalog = parseJsonc(fs.readFileSync(path.join(configDir, "opencode.jsonc"), "utf8")) as {
     skills: string[]
   }
-  assert.deepEqual(parsedAfterCatalog.skills, ["./team-skills"])
-
-  // Compat skill folder
-  const claude = find<ExistingSkill>("skill", (item) => item.id === "claude-skill")
-  removeExisting(claude, state)
-  assert.equal(fs.existsSync(path.join(home, ".claude", "skills", "claude-skill")), false)
+  assert.deepEqual(parsedAfterCatalog.skills, ["./team-skills", "~/.claude/skills"])
 
   // MCP server (V1 entry) and managed block
   const legacyMcp = find<ExistingMcp>("mcp", (item) => item.name === "legacy-mcp")
@@ -511,4 +539,13 @@ test("removeExisting deletes files, config entries, Orchestrator blocks and writ
     assert.equal(remainingIds.includes(gone), false, `still present after removal: ${gone}`)
   }
   assert.ok(remainingIds.includes("agent:legacy-reviewer"))
+  // Claude Code / other-agent compatibility skills are never touched.
+  for (const kept of [
+    path.join(home, ".claude", "skills", "claude-skill", "SKILL.md"),
+    path.join(home, ".agents", "skills", "agents-skill", "SKILL.md"),
+    path.join(projectDir, ".claude", "skills", "claude-project-skill", "SKILL.md"),
+    path.join(projectDir, ".agents", "skills", "agents-project-skill", "SKILL.md"),
+  ]) {
+    assert.equal(fs.existsSync(kept), true, `non-OpenCode skill must remain: ${kept}`)
+  }
 })
