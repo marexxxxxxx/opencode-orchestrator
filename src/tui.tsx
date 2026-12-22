@@ -38,6 +38,26 @@ import {
   type CatalogInstall,
   type SkillInstall,
 } from "./shared/install.ts"
+import { loadCleanupProgress, saveCleanupProgress, type CleanupProgress } from "./shared/cleanup.ts"
+import {
+  describeRemoval,
+  emptyExistingScan,
+  existingAgentsUsing,
+  existingAttachedCount,
+  existingDisplayName,
+  existingKindLabel,
+  existingSummary,
+  prettyPath,
+  removeExisting,
+  scanExisting,
+  type ExistingAgent,
+  type ExistingItem,
+  type ExistingMcp,
+  type ExistingPlugin,
+  type ExistingScanResult,
+  type ExistingSkill,
+  type ExistingTool,
+} from "./shared/existing.ts"
 import {
   addResourceToLibrary,
   agentModelLabel,
@@ -92,6 +112,7 @@ const TABS = [
   { id: "libraries", label: "Libraries", key: "6" },
   { id: "install", label: "Install", key: "7" },
   { id: "import", label: "Import", key: "8" },
+  { id: "existing", label: "Existing", key: "9" },
 ] as const
 
 type Tab = (typeof TABS)[number]["id"]
@@ -288,6 +309,10 @@ export default Plugin.define({
   setup(context) {
     const [state, setState] = createSignal<State>(loadState())
     const [tab, setTab] = createSignal<Tab>("agents")
+    const [existing, setExisting] = createSignal<ExistingScanResult>(emptyExistingScan())
+    const [cleanup, setCleanup] = createSignal(false)
+    const [progress, setProgress] = createSignal<CleanupProgress>(loadCleanupProgress())
+    const [wizardIndex, setWizardIndex] = createSignal(0)
     const [index, setIndex] = createSignal(0)
     const [mounted, setMounted] = createSignal(false)
     const [modalOpen, setModalOpen] = createSignal(false)
@@ -295,7 +320,11 @@ export default Plugin.define({
 
     /* ---------------- core state helpers ---------------- */
 
-    const refresh = () => setState(loadState())
+    const refresh = () => {
+      const s = loadState()
+      setState(s)
+      if (tab() === "existing") setExisting(scanExisting(s))
+    }
 
     const mutate = (fn: (draft: State) => void) => {
       const draft = cloneState(state())
@@ -403,6 +432,14 @@ export default Plugin.define({
     const rows = createMemo<Row[]>(() => {
       const s = state()
       const current = tab()
+      if (current === "existing") {
+        return existing().items.map((item) => ({
+          id: item.key,
+          title: truncate(existingDisplayName(item), 24),
+          tag: truncate(item.kind, 8),
+          sub: truncate(existingSummary(item), 42),
+        }))
+      }
       if (current === "agents") {
         return Object.values(s.agents)
           .sort((a, b) => a.name.localeCompare(b.name))
@@ -477,6 +514,12 @@ export default Plugin.define({
       return row ? state().libraries[row.id] : undefined
     })
 
+    const selectedExisting = createMemo<ExistingItem | undefined>(() => {
+      if (tab() !== "existing") return undefined
+      const row = selectedRow()
+      return row ? existing().items.find((item) => item.key === row.id) : undefined
+    })
+
     const listTitle = createMemo(() => {
       switch (tab()) {
         case "agents":
@@ -491,6 +534,8 @@ export default Plugin.define({
           return "Plugins"
         case "libraries":
           return "Libraries"
+        case "existing":
+          return "Existing on system"
         default:
           return ""
       }
@@ -510,6 +555,8 @@ export default Plugin.define({
           return "No plugins registered.\n\nPress a and paste an npm or GitHub plugin URL."
         case "libraries":
           return "No libraries yet.\n\nPress a to create a library, then add building blocks from the Skills, Tools, MCP and Plugins tabs (l)."
+        case "existing":
+          return "Nothing discovered on this system.\n\nOrchestrator scans OpenCode config files, agent folders (agents/agent/modes/mode), OpenCode skill folders, MCP servers, plugins and tool settings. Claude Code plugins/skills and other-agent compatibility folders are ignored.\n\nPress r to rescan."
         default:
           return ""
       }
@@ -530,6 +577,8 @@ export default Plugin.define({
           return "a install from URL · i install from URL · ←→ switch tab · esc home"
         case "import":
           return "a import agent · i install from URL · ←→ switch tab · esc home"
+        case "existing":
+          return "↑↓ select · enter menu · d delete · w cleanup wizard · r rescan · pgup/pgdn scroll"
         default:
           return ""
       }
@@ -550,6 +599,8 @@ export default Plugin.define({
           return Object.values(s.resources).filter((r) => r.kind === "plugin").length
         case "libraries":
           return Object.keys(s.libraries).length
+        case "existing":
+          return existing().items.length
         default:
           return 0
       }
@@ -557,7 +608,20 @@ export default Plugin.define({
 
     /* ---------------- navigation ---------------- */
 
+    const refreshExisting = (announce = false) => {
+      const result = scanExisting(state())
+      setExisting(result)
+      if (announce) {
+        if (result.warnings.length > 0) {
+          notify(`Scanned ${result.items.length} item(s) with ${result.warnings.length} warning(s): ${truncate(result.warnings[0], 120)}`, "warning")
+        } else {
+          notify(`Scanned ${result.items.length} item(s) from OpenCode config, agents, skills, MCP, plugins and tools.`, "info")
+        }
+      }
+    }
+
     const selectTab = (next: Tab) => {
+      if (next === "existing") refreshExisting()
       if (tab() !== next) {
         setTab(next)
         setIndex(0)
@@ -573,6 +637,15 @@ export default Plugin.define({
       const count = rows().length
       if (count === 0) return
       setIndex((currentIndex() + delta + count) % count)
+    }
+
+    const scrollDetail = (direction: 1 | -1) => {
+      try {
+        const target = cleanup() ? wizardScroll : detailScroll
+        target?.scrollBy(direction, "viewport")
+      } catch {
+        // scrolling is best-effort
+      }
     }
 
     const cycleTab = (delta: number) => {
@@ -1662,13 +1735,350 @@ export default Plugin.define({
       else if (action === "delete") await libraryDelete()
     }
 
+    /* ---------------- existing on system actions ---------------- */
+
+    const existingDelete = async () => {
+      const item = selectedExisting()
+      if (!item) {
+        notify("Select an existing item first (press 9 to scan).", "info")
+        return
+      }
+      if (item.kind === "plugin" && item.isSelf) {
+        notify("This is the Orchestrator plugin itself. Remove it with ./uninstall.sh instead.", "error")
+        return
+      }
+      const ok = await confirm({
+        title: `Delete ${existingKindLabel(item).toLowerCase()} "${existingDisplayName(item)}" from the system?`,
+        message: describeRemoval(item, state()).join("\n"),
+        label: { confirm: "Delete from system", cancel: "Cancel" },
+      })
+      if (!ok) return
+      await withBusy(`Deleting ${existingDisplayName(item)}…`, async () => {
+        const result = removeExisting(item, state())
+        if (result.stateChanged) {
+          saveState(result.nextState)
+          setState(result.nextState)
+        }
+        setExisting(scanExisting(result.nextState))
+        const changes = [
+          ...result.removedPaths.map((entry) => `deleted ${prettyPath(entry)}`),
+          ...result.editedConfigs.map((entry) => `updated ${prettyPath(entry)}`),
+        ]
+        const note = result.warnings.length ? ` (${truncate(result.warnings[0], 70)})` : ""
+        try {
+          await context.client.location.reload()
+        } catch {
+          // The config watcher reloads on its own; ignore reload errors here.
+        }
+        notify(
+          `Deleted ${item.kind} "${existingDisplayName(item)}" from the system${
+            changes.length ? ` — ${truncate(changes.join(", "), 110)}` : ""
+          }.${note}`,
+          "success",
+        )
+      })
+    }
+
+    const existingMenu = async () => {
+      const item = selectedExisting()
+      if (!item) {
+        refreshExisting(true)
+        return
+      }
+      const options: Array<{ title: string; value: string; description?: string }> = []
+      if (item.kind === "agent" && item.system.trim()) {
+        options.push({
+          title: "View system prompt…",
+          value: "prompt",
+          description: `${item.system.split(/\r?\n/).length} line(s)`,
+        })
+      }
+      options.push({
+        title: "Delete from system…",
+        value: "delete",
+        description: "Removes files, config entries and Orchestrator state for this item",
+      })
+      options.push({
+        title: "Open cleanup wizard…",
+        value: "wizard",
+        description: "Review existing items one by one: delete or keep each, save progress",
+      })
+      options.push({ title: "Rescan system", value: "rescan", description: "Scan config files and folders again" })
+      const action = await selectDialog<string>({
+        title: `${existingKindLabel(item)} · ${existingDisplayName(item)}`,
+        options,
+      })
+      if (action === "delete") await existingDelete()
+      else if (action === "wizard") openCleanupWizard()
+      else if (action === "rescan") refreshExisting(true)
+      else if (action === "prompt" && item.kind === "agent") {
+        await alert({ title: `System prompt · ${item.name}`, message: item.system })
+      }
+    }
+
+    /* ---------------- first-run cleanup wizard ---------------- */
+
+    const cleanupEligible = (item: ExistingItem) => !(item.kind === "plugin" && item.isSelf)
+
+    const undecidedFrom = (scan: ExistingScanResult, kept: string[]): ExistingItem[] => {
+      const keptSet = new Set(kept)
+      return scan.items.filter((item) => cleanupEligible(item) && !keptSet.has(item.key))
+    }
+
+    const wizardAll = createMemo(() => existing().items.filter(cleanupEligible))
+    const wizardItems = createMemo<ExistingItem[]>(() => {
+      const kept = new Set(progress().kept)
+      return wizardAll().filter((item) => !kept.has(item.key))
+    })
+    const wizardItem = createMemo<ExistingItem | undefined>(() => {
+      const list = wizardItems()
+      if (list.length === 0) return undefined
+      return list[Math.min(wizardIndex(), list.length - 1)]
+    })
+
+    const storeCleanup = (next: CleanupProgress): CleanupProgress => {
+      const saved = saveCleanupProgress(next)
+      setProgress(saved)
+      return saved
+    }
+
+    /** Prepares and opens the cleanup wizard. Returns false when there is nothing to show. */
+    const beginCleanup = (fresh: boolean): boolean => {
+      const stored = loadCleanupProgress()
+      let base: CleanupProgress
+      if (fresh || stored.completed) {
+        base = storeCleanup({ version: 1, completed: false, kept: [], deleted: [] })
+      } else {
+        setProgress(stored)
+        base = stored
+      }
+      const s = loadState()
+      setState(s)
+      const scan = scanExisting(s)
+      setExisting(scan)
+      const undecided = undecidedFrom(scan, base.kept)
+      if (undecided.length === 0) {
+        storeCleanup({ ...base, completed: true, completedAt: nowIso() })
+        if (fresh) notify("Nothing to clean up — no existing items found.", "info")
+        return false
+      }
+      setWizardIndex(0)
+      setCleanup(true)
+      return true
+    }
+
+    const openCleanupWizard = () => {
+      beginCleanup(true)
+    }
+
+    const finishCleanup = (
+      message: string,
+      tone: "success" | "info" | "warning" = "success",
+      finalProgress?: CleanupProgress,
+    ) => {
+      const next: CleanupProgress = finalProgress ?? { ...progress(), completed: true, completedAt: nowIso() }
+      storeCleanup(next)
+      setCleanup(false)
+      setWizardIndex(0)
+      setTab("existing")
+      setIndex(0)
+      refreshExisting()
+      notify(message, tone)
+    }
+
+    const wizardSave = () => {
+      const remaining = wizardItems().length
+      const current = progress()
+      if (remaining === 0) {
+        finishCleanup(
+          `Cleanup complete — ${current.kept.length} kept, ${current.deleted.length} deleted.`,
+          "success",
+          { ...current, completed: true, completedAt: nowIso() },
+        )
+        return
+      }
+      storeCleanup({ ...current })
+      setCleanup(false)
+      setWizardIndex(0)
+      setTab("existing")
+      setIndex(0)
+      refreshExisting()
+      notify(
+        `Cleanup progress saved. ${remaining} item${remaining === 1 ? "" : "s"} left — the wizard resumes on next start or via Existing → w.`,
+        "info",
+      )
+    }
+
+    const wizardKeep = () => {
+      const item = wizardItem()
+      if (!item) return
+      const current = progress()
+      const next: CleanupProgress = { ...current, kept: Array.from(new Set([...current.kept, item.key])) }
+      const remaining = undecidedFrom(existing(), next.kept).length
+      if (remaining === 0) {
+        finishCleanup(
+          `Cleanup complete — all items reviewed (${next.kept.length} kept, ${next.deleted.length} deleted).`,
+          "success",
+          { ...next, completed: true, completedAt: nowIso() },
+        )
+        return
+      }
+      storeCleanup(next)
+      notify(
+        `Kept ${existingKindLabel(item).toLowerCase()} "${existingDisplayName(item)}". ${remaining} undecided left.`,
+        "info",
+      )
+    }
+
+    const wizardKeepAll = () => {
+      const items = wizardItems()
+      if (items.length === 0) {
+        wizardSave()
+        return
+      }
+      const current = progress()
+      const next: CleanupProgress = {
+        ...current,
+        kept: Array.from(new Set([...current.kept, ...items.map((item) => item.key)])),
+        completed: true,
+        completedAt: nowIso(),
+      }
+      finishCleanup(
+        `Kept all ${items.length} remaining item${items.length === 1 ? "" : "s"}. Setup complete (${next.kept.length} kept, ${next.deleted.length} deleted).`,
+        "success",
+        next,
+      )
+    }
+
+    const wizardDelete = async () => {
+      const item = wizardItem()
+      if (!item) return
+      const ok = await confirm({
+        title: `Delete ${existingKindLabel(item).toLowerCase()} "${existingDisplayName(item)}" from the system?`,
+        message: describeRemoval(item, state()).join("\n"),
+        label: { confirm: "Delete from system", cancel: "Cancel" },
+      })
+      if (!ok) return
+      await withBusy(`Deleting ${existingDisplayName(item)}…`, async () => {
+        const result = removeExisting(item, state())
+        if (result.stateChanged) {
+          saveState(result.nextState)
+          setState(result.nextState)
+        }
+        const scan = scanExisting(result.nextState)
+        setExisting(scan)
+        const current = progress()
+        const next: CleanupProgress = {
+          version: 1,
+          completed: false,
+          kept: current.kept.filter((key) => key !== item.key),
+          deleted: Array.from(new Set([...current.deleted, item.key])),
+          createdAt: current.createdAt,
+        }
+        const remaining = undecidedFrom(scan, next.kept)
+        try {
+          await context.client.location.reload()
+        } catch {
+          // The config watcher reloads on its own.
+        }
+        if (remaining.length === 0) {
+          finishCleanup(
+            `Cleanup complete — deleted ${existingKindLabel(item).toLowerCase()} "${existingDisplayName(item)}". ${next.deleted.length} deleted, ${next.kept.length} kept.`,
+            "success",
+            { ...next, completed: true, completedAt: nowIso() },
+          )
+        } else {
+          storeCleanup(next)
+          notify(
+            `Deleted ${existingKindLabel(item).toLowerCase()} "${existingDisplayName(item)}" from the system. ${remaining.length} undecided left.`,
+            "success",
+          )
+        }
+      })
+    }
+
+    const wizardDeleteAll = async () => {
+      const targets = wizardAll()
+      if (targets.length === 0) {
+        wizardSave()
+        return
+      }
+      const keptCount = progress().kept.length
+      const ok = await confirm({
+        title: `Delete all ${targets.length} existing item${targets.length === 1 ? "" : "s"} from the system?`,
+        message: [
+          "Deletes every discovered agent, skill, MCP server, plugin and tool setting, except the Orchestrator plugin itself.",
+          keptCount > 0
+            ? `${keptCount} item${keptCount === 1 ? "" : "s"} previously marked as kept will be deleted too.`
+            : "",
+          "Config files are rewritten as plain JSON with a .bak.<timestamp> backup; files and folders are removed permanently.",
+          "OpenCode reloads afterwards.",
+        ]
+          .filter(Boolean)
+          .join("\n"),
+        label: { confirm: "Delete all", cancel: "Cancel" },
+      })
+      if (!ok) return
+      await withBusy(`Deleting ${targets.length} item${targets.length === 1 ? "" : "s"}…`, async () => {
+        const scan = scanExisting(state())
+        const list = scan.items.filter(cleanupEligible)
+        let working = state()
+        let stateDirty = false
+        const deletedKeys: string[] = []
+        const failures: string[] = []
+        for (const item of list) {
+          try {
+            const result = removeExisting(item, working)
+            if (result.stateChanged) {
+              working = result.nextState
+              stateDirty = true
+            }
+            deletedKeys.push(item.key)
+          } catch (error) {
+            failures.push(`${existingDisplayName(item)}: ${errorMessage(error)}`)
+          }
+        }
+        if (stateDirty) {
+          saveState(working)
+          setState(working)
+        }
+        const after = scanExisting(working)
+        setExisting(after)
+        const current = progress()
+        storeCleanup({
+          version: 1,
+          completed: true,
+          completedAt: nowIso(),
+          kept: [],
+          deleted: Array.from(new Set([...current.deleted, ...deletedKeys])),
+          createdAt: current.createdAt,
+        })
+        try {
+          await context.client.location.reload()
+        } catch {
+          // ignore reload errors
+        }
+        setCleanup(false)
+        setWizardIndex(0)
+        setTab("existing")
+        setIndex(0)
+        refreshExisting()
+        notify(
+          `Deleted ${deletedKeys.length} of ${list.length} item${list.length === 1 ? "" : "s"} from the system${
+            failures.length ? ` · ${failures.length} failed: ${truncate(failures[0], 70)}` : ""
+          }.`,
+          failures.length ? "warning" : "success",
+        )
+      })
+    }
+
     /* ---------------- help ---------------- */
 
     const showHelp = async () => {
       await alert({
         title: "Agent Orchestrator · Help",
         message: [
-          "Tabs — 1…8 or ← →: Agents · Skills · Tools · MCP · Plugins · Libraries · Install · Import",
+          "Tabs — 1…9 or ← →: Agents · Skills · Tools · MCP · Plugins · Libraries · Install · Import · Existing",
           "Global: ↑/↓ select · Enter action menu · h help · Esc back to home",
           "",
           "AGENTS (1): a new agent · p edit system prompt · e edit details (name, description, mode, model) · t attach block or library · x detach · s share (bundle + code) · d delete",
@@ -1676,6 +2086,9 @@ export default Plugin.define({
           "LIBRARIES (6): a new · e edit · m manage blocks · t attach whole library to agent · x detach · d delete",
           "INSTALL (7): a or Enter → paste a URL. Auto-detected: SKILL.md, catalog index.json, tool manifest, MCP endpoint, plugin page, agent bundle.",
           "IMPORT (8): a or Enter → paste a share code (ocorch:v1:…), bundle URL or file path.",
+          "EXISTING (9): scans old/pre-existing OpenCode agents (config + markdown, with system prompts and attached tools/skills/MCP), skills, MCP servers, plugins and tool settings. Claude Code plugins/skills and other-agent compatibility folders are ignored. r rescan · w cleanup wizard · d or Enter → Delete from system (removes files, config entries and Orchestrator state; .bak backups are written).",
+          "",
+          "FIRST-RUN CLEANUP: opens automatically after install while OpenCode items are undecided. One item at a time: d delete (confirmed) · k/enter keep · pgup/pgdn scroll · s save & exit (resumes next start) · a keep all · x delete all. Reopen from Existing with w.",
           "",
           "Created agents are registered in OpenCode immediately; attach building blocks to control which skills, tools and MCP servers they may use.",
         ].join("\n"),
@@ -1698,6 +2111,8 @@ export default Plugin.define({
         case "install":
           void installFromUrl()
           break
+        case "existing":
+          break
         default:
           void installFromUrl()
       }
@@ -1713,6 +2128,7 @@ export default Plugin.define({
           break
         case "install":
         case "import":
+        case "existing":
           break
         default:
           void resourceEdit()
@@ -1726,6 +2142,9 @@ export default Plugin.define({
           break
         case "libraries":
           void libraryDelete()
+          break
+        case "existing":
+          void existingDelete()
           break
         case "install":
         case "import":
@@ -1745,6 +2164,7 @@ export default Plugin.define({
           break
         case "install":
         case "import":
+        case "existing":
           break
         default:
           void resourceAttachToAgent()
@@ -1770,6 +2190,9 @@ export default Plugin.define({
         case "import":
           void importPrompt()
           break
+        case "existing":
+          void existingMenu()
+          break
         default:
           void resourceMenu()
       }
@@ -1782,7 +2205,8 @@ export default Plugin.define({
     }
 
     context.keymap.layer(() => {
-      const keys = keysEnabled()
+      const keys = keysEnabled() && !cleanup()
+      const wizardKeys = keysEnabled() && cleanup()
       const commands: KeymapCommand[] = [
         {
           id: "orchestrator.open",
@@ -1794,6 +2218,15 @@ export default Plugin.define({
           slash: { name: "orchestrator", aliases: ["orch"] },
           run: () => openPage(),
         },
+        /* First-run cleanup wizard */
+        { bind: "d", enabled: wizardKeys, run: shortcut(() => wizardDelete()) },
+        { bind: "k", enabled: wizardKeys, run: shortcut(() => wizardKeep()) },
+        { bind: "return", enabled: wizardKeys, run: shortcut(() => wizardKeep()) },
+        { bind: "s", enabled: wizardKeys, run: shortcut(() => wizardSave()) },
+        { bind: "a", enabled: wizardKeys, run: shortcut(() => wizardKeepAll()) },
+        { bind: "x", enabled: wizardKeys, run: shortcut(() => wizardDeleteAll()) },
+        { bind: "escape", enabled: wizardKeys, run: shortcut(() => wizardSave()) },
+        /* Normal Orchestrator tabs */
         { bind: "up", enabled: keys, run: shortcut(() => move(-1)) },
         { bind: "down", enabled: keys, run: shortcut(() => move(1)) },
         { bind: "k", enabled: keys, run: shortcut(() => move(-1)) },
@@ -1808,6 +2241,7 @@ export default Plugin.define({
         { bind: "6", enabled: keys, run: shortcut(() => selectTab("libraries")) },
         { bind: "7", enabled: keys, run: shortcut(() => selectTab("install")) },
         { bind: "8", enabled: keys, run: shortcut(() => selectTab("import")) },
+        { bind: "9", enabled: keys, run: shortcut(() => selectTab("existing")) },
         { bind: "return", enabled: keys, run: shortcut(contextAction) },
         { bind: "escape", enabled: keys, run: shortcut(goHome) },
         { bind: "h", enabled: keys, run: shortcut(() => showHelp()) },
@@ -1822,6 +2256,10 @@ export default Plugin.define({
         { bind: "l", enabled: keys, run: shortcut(() => (KIND_BY_TAB[tab()] ? resourceAddToLibrary() : undefined)) },
         { bind: "u", enabled: keys, run: shortcut(() => (KIND_BY_TAB[tab()] ? resourceUpdate() : undefined)) },
         { bind: "m", enabled: keys, run: shortcut(() => (tab() === "libraries" ? libraryMenu() : undefined)) },
+        { bind: "r", enabled: keys, run: shortcut(() => (tab() === "existing" ? refreshExisting(true) : undefined)) },
+        { bind: "w", enabled: keys, run: shortcut(() => (tab() === "existing" ? openCleanupWizard() : undefined)) },
+        { bind: "pageup", enabled: keysEnabled(), run: shortcut(() => scrollDetail(-1)) },
+        { bind: "pagedown", enabled: keysEnabled(), run: shortcut(() => scrollDetail(1)) },
       ]
       return { mode: "global", commands }
     })
@@ -1830,6 +2268,70 @@ export default Plugin.define({
       name: "orchestrator",
       render: () => <OrchestratorPage />,
     })
+
+    /* First-run cleanup screen: open automatically on a fresh install / pending run. */
+    let autoCleanupTimer: ReturnType<typeof setTimeout> | undefined
+    let autoCleanupSettled = false
+    const scheduleAutoCleanup = (attempt = 0) => {
+      if (autoCleanupSettled) return
+      if (loadCleanupProgress().completed) {
+        autoCleanupSettled = true
+        return
+      }
+      let routeType = ""
+      let routeName = ""
+      try {
+        const route = context.ui.router.current()
+        routeType = route.type
+        if (route.type === "plugin") routeName = route.name
+      } catch {
+        routeType = ""
+      }
+      if (routeType === "plugin" && routeName === "orchestrator") {
+        autoCleanupSettled = true
+        beginCleanup(false)
+        return
+      }
+      if (routeType === "home") {
+        autoCleanupSettled = true
+        if (!beginCleanup(false)) return
+        try {
+          context.ui.router.navigate({ type: "plugin", name: "orchestrator" })
+        } catch {
+          // ignore navigation errors
+        }
+        // The host may still be settling its startup route; re-assert briefly.
+        let tries = 0
+        const reassert = () => {
+          if (!cleanup() || tries >= 5) return
+          tries += 1
+          let current = ""
+          try {
+            current = context.ui.router.current().type
+          } catch {
+            current = ""
+          }
+          if (current === "plugin") return
+          if (current === "home") {
+            try {
+              context.ui.router.navigate({ type: "plugin", name: "orchestrator" })
+            } catch {
+              // ignore
+            }
+          }
+          autoCleanupTimer = setTimeout(reassert, 400)
+        }
+        autoCleanupTimer = setTimeout(reassert, 500)
+        return
+      }
+      if (routeType === "" && attempt < 25) {
+        autoCleanupTimer = setTimeout(() => scheduleAutoCleanup(attempt + 1), 200)
+        return
+      }
+      // A session or another plugin page is open: never interrupt the user.
+      autoCleanupSettled = true
+    }
+    autoCleanupTimer = setTimeout(() => scheduleAutoCleanup(), 600)
 
     /* ---------------- components ---------------- */
 
@@ -1852,6 +2354,8 @@ export default Plugin.define({
     }
 
     let listScroll: ScrollBoxRenderable | undefined
+    let detailScroll: ScrollBoxRenderable | undefined
+    let wizardScroll: ScrollBoxRenderable | undefined
     let rowRefs: Array<BoxRenderable | undefined> = []
 
     createEffect(() => {
@@ -1863,6 +2367,20 @@ export default Plugin.define({
       if (node && listScroll && tab() !== "install" && tab() !== "import") {
         listScroll.scrollChildIntoView(node, { align: "nearest" })
       }
+    })
+
+    createEffect(() => {
+      // Reset the detail pane to the top when a different item is selected.
+      void tab()
+      void selectedRow()?.id
+      if (detailScroll) detailScroll.scrollTop = 0
+    })
+
+    createEffect(() => {
+      // Reset the wizard detail scroll position when the current item changes.
+      void cleanup()
+      void wizardItem()?.key
+      if (wizardScroll) wizardScroll.scrollTop = 0
     })
 
     const AgentDetail = (props: { agent: AgentDef }) => {
@@ -2112,6 +2630,439 @@ export default Plugin.define({
       )
     }
 
+    const ExistingDetail = (props: { item: ExistingItem; wizard?: boolean }) => {
+      const agents = createMemo(() =>
+        existing().items.filter((entry): entry is ExistingAgent => entry.kind === "agent"),
+      )
+      return (
+        <Switch>
+          <Match when={props.item.kind === "agent"}>
+            <ExistingAgentDetail
+              agent={props.item as ExistingAgent}
+              wizard={props.wizard}
+              onViewPrompt={(agent) =>
+                void alert({ title: `System prompt · ${agent.name}`, message: agent.system || "(empty)" })
+              }
+            />
+          </Match>
+          <Match when={props.item.kind === "skill"}>
+            <ExistingSkillDetail skill={props.item as ExistingSkill} agents={agents()} wizard={props.wizard} />
+          </Match>
+          <Match when={props.item.kind === "mcp"}>
+            <ExistingMcpDetail server={props.item as ExistingMcp} agents={agents()} wizard={props.wizard} />
+          </Match>
+          <Match when={props.item.kind === "plugin"}>
+            <ExistingPluginDetail plugin={props.item as ExistingPlugin} agents={agents()} wizard={props.wizard} />
+          </Match>
+          <Match when={props.item.kind === "tool"}>
+            <ExistingToolDetail tool={props.item as ExistingTool} agents={agents()} wizard={props.wizard} />
+          </Match>
+        </Switch>
+      )
+    }
+
+    const ExistingAccessBlock = (props: { title: string; items: string[]; tone?: "normal" | "warning" }) => {
+      const ctx = usePlugin()
+      const theme = ctx.theme
+      return (
+        <Show when={props.items.length > 0}>
+          <text marginTop={1} fg={theme.text.action.primary.base} attributes={1}>
+            {props.title} ({props.items.length})
+          </text>
+          <For each={props.items}>
+            {(entry) => (
+              <text fg={props.tone === "warning" ? theme.text.feedback.warning.base : theme.text.muted} wrapMode="word">
+                {"  "}• {entry}
+              </text>
+            )}
+          </For>
+        </Show>
+      )
+    }
+
+    const ExistingUsedBy = (props: { item: ExistingItem; agents: ExistingAgent[] }) => {
+      const ctx = usePlugin()
+      const theme = ctx.theme
+      const users = createMemo(() => existingAgentsUsing(props.item, props.agents))
+      return (
+        <>
+          <SectionTitle>REFERENCED BY AGENTS</SectionTitle>
+          <Show
+            when={users().length > 0}
+            fallback={
+              <text fg={theme.text.faint} wrapMode="word">
+                No discovered agent grants access to this resource explicitly.
+              </text>
+            }
+          >
+            <For each={users()}>{(name) => <text fg={theme.text.muted}>• {name}</text>}</For>
+          </Show>
+        </>
+      )
+    }
+
+    const ExistingAgentDetail = (props: { agent: ExistingAgent; wizard?: boolean; onViewPrompt: (agent: ExistingAgent) => void }) => {
+      const ctx = usePlugin()
+      const theme = ctx.theme
+      const agent = () => props.agent
+      const access = () => agent().access
+      const hasAccess = () =>
+        access().skills.length +
+          access().mcp.length +
+          access().customTools.length +
+          access().pluginTools.length +
+          access().builtin.length +
+          access().other.length +
+          access().legacyTools.length >
+        0
+      return (
+        <box flexDirection="column">
+          <box flexDirection="row" justifyContent="space-between" gap={1}>
+            <text fg={theme.text.base} attributes={1}>
+              {agent().name}
+            </text>
+            <text fg={theme.text.action.primary.base}>
+              agent · {agent().mode} · {agent().format.toUpperCase()}
+            </text>
+          </box>
+          <text fg={theme.text.faint} wrapMode="word">
+            id: {agent().id} · {agent().scope}
+            {agent().hidden ? " · hidden" : ""}
+            {agent().disabled ? " · disabled" : ""}
+            {agent().managed ? " · also in Orchestrator state" : ""}
+          </text>
+          <Show when={agent().description}>
+            <text marginTop={1} fg={theme.text.muted} wrapMode="word">
+              {agent().description}
+            </text>
+          </Show>
+          <Show when={agent().model}>
+            <text marginTop={1} fg={theme.text.faint}>
+              model: {agent().model}
+            </text>
+          </Show>
+
+          <SectionTitle>SOURCE{agent().sources.length === 1 ? "" : "S"} ({agent().sources.length})</SectionTitle>
+          <For each={agent().sources}>
+            {(source) => (
+              <text fg={theme.text.muted} wrapMode="word">
+                •{" "}
+                {source.kind === "config"
+                  ? `${prettyPath(source.path)} → ${source.section}.${source.key}`
+                  : `${prettyPath(source.path)} (markdown)`}{" "}
+                · {source.scope}
+              </text>
+            )}
+          </For>
+
+          <SectionTitle>
+            SYSTEM PROMPT ({agent().system.trim() ? `${agent().system.split(/\r?\n/).length} line(s)` : "empty"})
+          </SectionTitle>
+          <Show
+            when={agent().system.trim()}
+            fallback={
+              <text fg={theme.text.faint} wrapMode="word">
+                No system prompt set — inherits OpenCode's default prompt.
+              </text>
+            }
+          >
+            <text fg={theme.text.muted} wrapMode="word">
+              {agent().system}
+            </text>
+            <Show when={!props.wizard}>
+              <text marginTop={1} fg={theme.text.faint}>
+                Press Enter → View system prompt for a focused view.
+              </text>
+            </Show>
+          </Show>
+
+          <SectionTitle>ATTACHED TOOLS & RESOURCES</SectionTitle>
+          <Show
+            when={hasAccess()}
+            fallback={
+              <text fg={theme.text.faint} wrapMode="word">
+                No explicit permission rules found — this agent uses OpenCode's defaults.
+              </text>
+            }
+          >
+            <ExistingAccessBlock title="SKILLS" items={access().skills} />
+            <ExistingAccessBlock title="MCP SERVERS" items={access().mcp} />
+            <ExistingAccessBlock title="CUSTOM & PLUGIN TOOLS" items={[...access().customTools, ...access().pluginTools]} />
+            <ExistingAccessBlock title="LEGACY TOOLS (V1)" items={access().legacyTools} />
+            <ExistingAccessBlock title="BUILT-IN TOOLS" items={access().builtin} />
+            <ExistingAccessBlock title="OTHER TOOL ACTIONS" items={access().other} />
+            <ExistingAccessBlock title="DENIED" items={access().denied} tone="warning" />
+          </Show>
+
+          <SectionTitle>PERMISSION RULES</SectionTitle>
+          <Show
+            when={agent().ownRules.length > 0}
+            fallback={
+              <text fg={theme.text.faint} wrapMode="word">
+                No agent-specific permission rules.
+              </text>
+            }
+          >
+            <For each={agent().ownRules}>
+              {(rule) => (
+                <text fg={theme.text.muted} wrapMode="word">
+                  {"  "}• {rule.effect} · {rule.action}
+                  {rule.resource && rule.resource !== "*" ? ` · "${rule.resource}"` : ""}
+                </text>
+              )}
+            </For>
+          </Show>
+          <Show when={agent().globalRules.length > 0}>
+            <text marginTop={1} fg={theme.text.action.primary.base} attributes={1}>
+              INHERITED FROM CONFIG ({agent().globalRules.length})
+            </text>
+            <For each={agent().globalRules}>
+              {(rule) => (
+                <text fg={theme.text.faint} wrapMode="word">
+                  {"  "}• {rule.effect} · {rule.action}
+                  {rule.resource && rule.resource !== "*" ? ` · "${rule.resource}"` : ""}
+                </text>
+              )}
+            </For>
+          </Show>
+
+          <Show when={agent().warnings.length > 0}>
+            <SectionTitle>NOTES</SectionTitle>
+            <For each={agent().warnings}>
+              {(warning) => (
+                <text fg={theme.text.feedback.warning.base} wrapMode="word">
+                  • {warning}
+                </text>
+              )}
+            </For>
+          </Show>
+
+          <Show when={!props.wizard}>
+            <text marginTop={1} fg={theme.text.faint} wrapMode="word">
+              Ignored/unsupported V1 fields (like temperature) are not shown. Press d or Enter → Delete from system to remove this agent from its config file(s), markdown file and Orchestrator state.
+            </text>
+          </Show>
+        </box>
+      )
+    }
+
+    const ExistingSkillDetail = (props: { skill: ExistingSkill; agents: ExistingAgent[]; wizard?: boolean }) => {
+      const ctx = usePlugin()
+      const theme = ctx.theme
+      const skill = () => props.skill
+      return (
+        <box flexDirection="column">
+          <box flexDirection="row" justifyContent="space-between" gap={1}>
+            <text fg={theme.text.base} attributes={1}>
+              {existingDisplayName(skill())}
+            </text>
+            <text fg={theme.text.action.primary.base}>
+              skill · {skill().sourceKind} · {skill().scope}
+            </text>
+          </box>
+          <text fg={theme.text.faint} wrapMode="word">
+            id: {skill().id}
+            {skill().managed ? " · managed by Orchestrator" : ""}
+          </text>
+          <Show when={skill().description}>
+            <text marginTop={1} fg={theme.text.muted} wrapMode="word">
+              {skill().description}
+            </text>
+          </Show>
+          <SectionTitle>LOCATION</SectionTitle>
+          <text fg={theme.text.muted} wrapMode="word">
+            {skill().sourceKind === "catalog-url" ? skill().path : prettyPath(skill().dir ?? skill().path)}
+          </text>
+          <Show when={skill().rootLabel}>
+            <text fg={theme.text.faint} wrapMode="word">
+              source: {skill().rootLabel}
+            </text>
+          </Show>
+          <Show when={skill().sourceKind !== "catalog-url"}>
+            <text fg={theme.text.faint}>
+              {skill().files} file{skill().files === 1 ? "" : "s"} ·{" "}
+              {skill().autoinvoke ? "advertised to the model" : "hidden from model (autoinvoke false)"}
+            </text>
+          </Show>
+          <Show when={skill().configRef}>
+            <text fg={theme.text.faint} wrapMode="word">
+              configured in {prettyPath(skill().configRef!.path)} at {skill().configRef!.pointer.join(".")}
+            </text>
+          </Show>
+          <ExistingUsedBy item={skill()} agents={props.agents} />
+          <Show when={skill().warnings.length > 0}>
+            <SectionTitle>NOTES</SectionTitle>
+            <For each={skill().warnings}>
+              {(warning) => (
+                <text fg={theme.text.feedback.warning.base} wrapMode="word">
+                  • {warning}
+                </text>
+              )}
+            </For>
+          </Show>
+          <Show when={!props.wizard}>
+            <text marginTop={1} fg={theme.text.faint} wrapMode="word">
+              Press d or Enter → Delete from system to remove this skill from disk (or its catalog entry from the config).
+            </text>
+          </Show>
+        </box>
+      )
+    }
+
+    const ExistingMcpDetail = (props: { server: ExistingMcp; agents: ExistingAgent[]; wizard?: boolean }) => {
+      const ctx = usePlugin()
+      const theme = ctx.theme
+      const server = () => props.server
+      return (
+        <box flexDirection="column">
+          <box flexDirection="row" justifyContent="space-between" gap={1}>
+            <text fg={theme.text.base} attributes={1}>
+              {server().name}
+            </text>
+            <text fg={theme.text.action.primary.base}>
+              MCP · {server().transport}
+              {server().disabled ? " · disabled" : ""}
+            </text>
+          </box>
+          <text fg={theme.text.faint} wrapMode="word">
+            {server().scope}
+            {server().managed ? " · also in Orchestrator state" : ""}
+          </text>
+          <SectionTitle>ENDPOINT</SectionTitle>
+          <Show when={server().url}>
+            <text fg={theme.text.muted} wrapMode="word">
+              {server().url}
+            </text>
+          </Show>
+          <Show when={server().command && server().command!.length > 0}>
+            <text fg={theme.text.muted} wrapMode="word">
+              {server().command!.join(" ")}
+            </text>
+          </Show>
+          <Show when={server().headers.length > 0}>
+            <text fg={theme.text.faint} wrapMode="word">
+              headers: {server().headers.join(", ")}
+            </text>
+          </Show>
+          <SectionTitle>CONFIGURED IN ({server().sources.length})</SectionTitle>
+          <For each={server().sources}>
+            {(source) => (
+              <text fg={theme.text.muted} wrapMode="word">
+                • {prettyPath(source.path)} → {source.section}.{source.key} · {source.scope}
+                {source.shape === "v1" ? " · V1 format" : ""}
+              </text>
+            )}
+          </For>
+          <ExistingUsedBy item={server()} agents={props.agents} />
+          <Show when={!props.wizard}>
+            <text marginTop={1} fg={theme.text.faint} wrapMode="word">
+              Press d or Enter → Delete from system to remove this server from the config (and Orchestrator state, if present). Restart of the MCP connection happens automatically on reload.
+            </text>
+          </Show>
+        </box>
+      )
+    }
+
+    const ExistingPluginDetail = (props: { plugin: ExistingPlugin; agents: ExistingAgent[]; wizard?: boolean }) => {
+      const ctx = usePlugin()
+      const theme = ctx.theme
+      const plugin = () => props.plugin
+      return (
+        <box flexDirection="column">
+          <box flexDirection="row" justifyContent="space-between" gap={1}>
+            <text fg={theme.text.base} attributes={1}>
+              {plugin().name}
+            </text>
+            <text fg={theme.text.action.primary.base}>
+              plugin · {plugin().local ? "local" : "package"} · {plugin().scope}
+            </text>
+          </box>
+          <text marginTop={1} fg={theme.text.muted} wrapMode="word">
+            spec: {plugin().spec}
+          </text>
+          <Show when={plugin().resolvedPath}>
+            <text fg={theme.text.faint} wrapMode="word">
+              path: {prettyPath(plugin().resolvedPath!)}
+            </text>
+          </Show>
+          <Show when={plugin().isSelf}>
+            <text marginTop={1} fg={theme.text.feedback.warning.base} wrapMode="word">
+              This is the Orchestrator plugin itself. Deleting it here is blocked — use ./uninstall.sh.
+            </text>
+          </Show>
+          <Show when={plugin().managed}>
+            <text marginTop={1} fg={theme.text.faint} wrapMode="word">
+              Also registered as an Orchestrator building block; deleting removes both.
+            </text>
+          </Show>
+          <SectionTitle>REGISTERED IN ({plugin().sources.length})</SectionTitle>
+          <For each={plugin().sources}>
+            {(source) => (
+              <text fg={theme.text.muted} wrapMode="word">
+                •{" "}
+                {source.type === "config"
+                  ? `${prettyPath(source.path)} → ${source.arrayKey}[${source.index}] · ${source.scope}`
+                  : `${prettyPath(source.path)} (auto-discovered file) · ${source.scope}`}
+              </text>
+            )}
+          </For>
+          <ExistingUsedBy item={plugin()} agents={props.agents} />
+          <Show when={!props.wizard}>
+            <text marginTop={1} fg={theme.text.faint} wrapMode="word">
+              {plugin().isSelf
+                ? "This is the Orchestrator plugin itself — deleting it here is blocked. Remove it with ./uninstall.sh instead."
+                : "Press d or Enter → Delete from system to remove it from the config file or delete a local auto-discovered plugin file/package. Package caches stay until OpenCode prunes them."}
+            </text>
+          </Show>
+        </box>
+      )
+    }
+
+    const ExistingToolDetail = (props: { tool: ExistingTool; agents: ExistingAgent[]; wizard?: boolean }) => {
+      const ctx = usePlugin()
+      const theme = ctx.theme
+      const tool = () => props.tool
+      return (
+        <box flexDirection="column">
+          <box flexDirection="row" justifyContent="space-between" gap={1}>
+            <text fg={theme.text.base} attributes={1}>
+              {tool().name}
+            </text>
+            <text fg={theme.text.action.primary.base}>
+              tool · {tool().origin === "config" ? (tool().enabled ? "enabled" : "disabled") : "custom tool file"} · {tool().scope}
+            </text>
+          </box>
+          <Show when={tool().path}>
+            <text marginTop={1} fg={theme.text.muted} wrapMode="word">
+              {prettyPath(tool().path!)}
+            </text>
+          </Show>
+          <Show when={tool().managed}>
+            <text marginTop={1} fg={theme.text.faint} wrapMode="word">
+              Also registered as an Orchestrator tool block; deleting removes both.
+            </text>
+          </Show>
+          <SectionTitle>DEFINED IN ({tool().sources.length})</SectionTitle>
+          <For each={tool().sources}>
+            {(source) => (
+              <text fg={theme.text.muted} wrapMode="word">
+                •{" "}
+                {source.type === "config"
+                  ? `${prettyPath(source.path)} → tools.${source.key} · ${source.scope}`
+                  : `${prettyPath(source.path)} (custom tool file) · ${source.scope}`}
+              </text>
+            )}
+          </For>
+          <ExistingUsedBy item={tool()} agents={props.agents} />
+          <Show when={!props.wizard}>
+            <text marginTop={1} fg={theme.text.faint} wrapMode="word">
+              Press d or Enter → Delete from system to remove the tool setting from the config or delete the custom tool file.
+            </text>
+          </Show>
+        </box>
+      )
+    }
+
     const InstallPanel = () => {
       const ctx = usePlugin()
       const theme = ctx.theme
@@ -2267,7 +3218,14 @@ export default Plugin.define({
           title=" Details "
           titleColor={theme.text.faint}
         >
-          <scrollbox flexGrow={1} focused={false} paddingX={1}>
+          <scrollbox
+            ref={(el: BoxRenderable) => {
+              detailScroll = el as unknown as ScrollBoxRenderable
+            }}
+            flexGrow={1}
+            focused={false}
+            paddingX={1}
+          >
             <box flexDirection="column" paddingY={0}>
               <Switch>
                 <Match when={tab() === "agents"}>
@@ -2294,9 +3252,164 @@ export default Plugin.define({
                     {(library) => <LibraryDetail library={library()} />}
                   </Show>
                 </Match>
+                <Match when={tab() === "existing"}>
+                  <Show
+                    when={selectedExisting()}
+                    fallback={
+                      <EmptyDetail text="No existing item selected. Press 9 to scan, r to rescan. Discovered agents, skills, MCP servers, plugins and tool settings appear here." />
+                    }
+                  >
+                    {(item) => <ExistingDetail item={item()} />}
+                  </Show>
+                </Match>
               </Switch>
             </box>
           </scrollbox>
+        </box>
+      )
+    }
+
+    const CleanupButton = (props: {
+      label: string
+      hint: string
+      tone?: "normal" | "primary" | "danger"
+      onPress: () => unknown
+    }) => {
+      const ctx = usePlugin()
+      const theme = ctx.theme
+      const fg = () =>
+        props.tone === "danger"
+          ? theme.text.feedback.warning.base
+          : props.tone === "primary"
+            ? theme.text.action.primary.base
+            : theme.text.base
+      return (
+        <box
+          flexDirection="row"
+          gap={1}
+          paddingX={1}
+          backgroundColor={theme.background.raised.high}
+          onMouseDown={() => {
+            if (!busy() && !modalOpen()) void props.onPress()
+          }}
+        >
+          <text fg={fg()} attributes={1}>
+            {props.label}
+          </text>
+          <text fg={theme.text.faint}>{props.hint}</text>
+        </box>
+      )
+    }
+
+    const CleanupPage = () => {
+      const ctx = usePlugin()
+      const theme = ctx.theme
+      const total = createMemo(() => wizardAll().length)
+      const currentPos = createMemo(() => {
+        const list = wizardItems()
+        if (list.length === 0) return 0
+        return Math.min(wizardIndex(), list.length - 1) + 1
+      })
+      return (
+        <box flexDirection="column" flexGrow={1} backgroundColor={theme.background.base}>
+          {/* Header */}
+          <box
+            flexDirection="row"
+            justifyContent="space-between"
+            alignItems="center"
+            paddingX={2}
+            backgroundColor={theme.background.raised.base}
+          >
+            <box flexDirection="row" gap={1}>
+              <text fg={theme.text.action.primary.base} attributes={1}>
+                ◆ AGENT ORCHESTRATOR
+              </text>
+              <text fg={theme.text.muted}>first-run cleanup · OpenCode only · delete or keep existing items</text>
+            </box>
+            <Show
+              when={!busy()}
+              fallback={
+                <text fg={theme.text.feedback.warning.base} attributes={1}>
+                  ● {busy()}
+                </text>
+              }
+            >
+              <text fg={theme.text.faint}>
+                {wizardItems().length} undecided · {progress().kept.length} kept · {progress().deleted.length} deleted
+              </text>
+            </Show>
+          </box>
+          <box paddingX={2} backgroundColor={theme.background.raised.base}>
+            <text fg={theme.text.faint} wrapMode="word">
+              Delete removes the item from the system (config backups are written). Keep leaves it untouched. Save stores
+              your progress and exits — the wizard resumes on the next OpenCode start; Keep all / Delete all finish now.
+            </text>
+          </box>
+          <box height={1} />
+
+          <Show
+            when={wizardItem()}
+            fallback={
+              <box flexGrow={1} alignItems="center" justifyContent="center" paddingX={4}>
+                <text fg={theme.text.muted} wrapMode="word">
+                  All discovered items have been handled.
+                </text>
+              </box>
+            }
+          >
+            {(item) => (
+              <box
+                flexDirection="column"
+                flexGrow={1}
+                flexShrink={1}
+                marginX={2}
+                border
+                borderStyle="rounded"
+                borderColor={theme.border.base}
+                backgroundColor={theme.background.raised.base}
+                title={` Item ${currentPos()} of ${wizardItems().length} undecided · ${total()} discovered `}
+                titleColor={theme.text.faint}
+              >
+                <scrollbox
+                  ref={(el: BoxRenderable) => {
+                    wizardScroll = el as unknown as ScrollBoxRenderable
+                  }}
+                  flexGrow={1}
+                  focused={false}
+                  paddingX={1}
+                >
+                  <box flexDirection="column" paddingY={0}>
+                    <ExistingDetail item={item()} wizard />
+                  </box>
+                </scrollbox>
+              </box>
+            )}
+          </Show>
+
+          {/* Action buttons */}
+          <box
+            flexDirection="row"
+            justifyContent="space-between"
+            paddingX={2}
+            gap={1}
+            backgroundColor={theme.background.raised.base}
+          >
+            <box flexDirection="row" gap={1}>
+              <CleanupButton label="Delete" hint="d" tone="danger" onPress={() => wizardDelete()} />
+              <CleanupButton label="Keep" hint="k / enter" tone="primary" onPress={() => wizardKeep()} />
+            </box>
+            <box flexDirection="row" gap={1}>
+              <CleanupButton label="Save" hint="s" onPress={() => wizardSave()} />
+              <CleanupButton label="Keep all" hint="a" onPress={() => wizardKeepAll()} />
+              <CleanupButton label="Delete all" hint="x" tone="danger" onPress={() => wizardDeleteAll()} />
+            </box>
+          </box>
+          <box paddingX={2} backgroundColor={theme.background.raised.base}>
+            <text fg={theme.text.faint}>
+              d delete current · k/enter keep current · pgup/pgdn scroll · s save & exit · a keep all · x delete all · esc
+              save & exit
+            </text>
+          </box>
         </box>
       )
     }
@@ -2311,12 +3424,14 @@ export default Plugin.define({
       onCleanup(() => {
         setMounted(false)
         listScroll = undefined
+        detailScroll = undefined
         rowRefs = []
       })
       const isListTab = () => tab() !== "install" && tab() !== "import"
       return (
-        <box flexDirection="column" flexGrow={1} backgroundColor={theme.background.base}>
-          {/* Header */}
+        <Show when={!cleanup()} fallback={<CleanupPage />}>
+          <box flexDirection="column" flexGrow={1} backgroundColor={theme.background.base}>
+            {/* Header */}
           <box
             flexDirection="row"
             justifyContent="space-between"
@@ -2398,11 +3513,13 @@ export default Plugin.define({
             <text fg={theme.text.faint}>{footerHints()}</text>
             <text fg={theme.text.faint}>h help · esc home</text>
           </box>
-        </box>
+          </box>
+        </Show>
       )
     }
 
     return () => {
+      if (autoCleanupTimer) clearTimeout(autoCleanupTimer)
       unregister()
     }
   },

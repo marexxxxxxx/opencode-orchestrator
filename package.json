@@ -1,6 +1,6 @@
 {
   "name": "opencode-orchestrator",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Agent orchestrator for OpenCode: create agents, install skills/tools/MCP servers from URLs, organize them in libraries and share complete agents.",
   "type": "module",
   "license": "MIT",
@@ -54,7 +54,8 @@
     }
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
   },
   "devDependencies": {
     "@opentui/core": "^0.9.19",

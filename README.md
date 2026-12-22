@@ -18,6 +18,8 @@ Built for OpenCode's V2 plugin system (server part + TUI part in one package). T
 | Libraries | Group blocks into named libraries; attach or detach a whole library to an agent with one action. Editing a library applies live to every agent that has it attached. |
 | Updates | `u` re-downloads a skill/tool/MCP block from its source and replaces it in place; plugin blocks run `opencode plugin update`. |
 | Sharing | Share an agent as a bundle file (`.ocorch.json`), a compact share code (`ocorch:v1:…`, also saved as `.ocorch.txt`), or a hosted URL. Import accepts all three. |
+| Existing on system | Tab `9` scans pre-existing/legacy agents, skills, MCP servers, plugins and tool settings in **OpenCode only** config files and folders (Claude Code plugins/skills and other-agent compatibility dirs are ignored). Shows each agent's system prompt and the tools, skills and MCP servers attached to it via permissions; deletes them from the system (`d`) with config backups. |
+| First-run cleanup | On a fresh install (pending cleanup progress) a cleanup screen opens automatically: go through the discovered items one by one, delete or keep each, with **Save**, **Keep all** and **Delete all** buttons. Progress is stored in `<config>/orchestrator/setup.json`; Save resumes on the next start. |
 | Easy install | `./install.sh` registers the plugin in the local OpenCode config; `uninstall.sh` removes it. |
 
 ## Requirements
@@ -84,7 +86,7 @@ Installed skills under `<config>/skills/` are native OpenCode skills and are int
 
 ## Using the TUI
 
-Top bar shows global counts. Tabs are switched with `1`–`8` or `←`/`→`.
+Top bar shows global counts. Tabs are switched with `1`–`9` or `←`/`→`.
 
 | Key | Tab | Action |
 | --- | --- | --- |
@@ -96,8 +98,9 @@ Top bar shows global counts. Tabs are switched with `1`–`8` or `←`/`→`.
 | `6` | Libraries | Block collections |
 | `7` | Install | Paste a URL to install a building block |
 | `8` | Import | Paste a share code, bundle URL or file path |
+| `9` | Existing | Pre-existing/legacy agents, skills, MCP servers, plugins and tools on the system |
 
-Global keys: `↑`/`↓` select, `Enter` open the action menu, `h` help, `Esc` go back / close dialogs, `s` share the selected agent on the Agents tab.
+Global keys: `↑`/`↓` select, `Enter` open the action menu, `PageUp`/`PageDown` scroll the details pane, `h` help, `Esc` go back / close dialogs, `s` share the selected agent on the Agents tab.
 
 | Context | Keys |
 | --- | --- |
@@ -106,6 +109,8 @@ Global keys: `↑`/`↓` select, `Enter` open the action menu, `h` help, `Esc` g
 | Libraries | `a` new library · `e` edit · `m` manage blocks · `t` attach whole library · `x` detach library · `d` delete |
 | Install | `a` or `i` paste URL |
 | Import | `a` paste share code / URL / path · `i` install a building block instead |
+| Existing | `d` delete from system · `Enter` action menu (view system prompt, delete, rescan) · `r` rescan · `w` open cleanup wizard |
+| Cleanup wizard | `d` delete current item (confirmed) · `k`/`Enter` keep current item · `PageUp`/`PageDown` scroll · `s` save & exit (resumes next start) · `a` keep all · `x` delete all · `Esc` save & exit |
 
 The system prompt editor is multi-line: `Enter` or `Ctrl+S` saves, `Ctrl+J` (or `Alt+Enter`) inserts a new line, `Esc` cancels.
 
@@ -218,11 +223,77 @@ On import, Orchestrator checks for conflicting ids (agent, resources, skill fold
 - Share codes are compressed, not encrypted. Bundles may contain header values (tokens) from MCP/tool configuration — treat share files and codes as sensitive.
 - Very large skills can make the share code long; prefer sharing the `.ocorch.json` file or hosting it at a URL in that case.
 
+## Discovering and removing existing (legacy) setup
+
+Tab `9` (**Existing**) scans everything OpenCode already loads on this machine, independent of what was created in Orchestrator. It answers three questions: which old agents exist (with their system prompts), which tools/skills/MCP servers are attached to them, and how to delete them from the system.
+
+### Sources scanned
+
+| Area | Where Orchestrator looks |
+| --- | --- |
+| Config files | System config dirs (`/Library/Application Support/opencode` on macOS, `/etc/opencode` on Linux), `<config>/opencode.json(c)` and project `opencode.json(c)` / `.opencode/opencode.json(c)` walking up from the current directory. JSONC comments and trailing commas are supported. |
+| Agents | Markdown files under `agents/`, legacy `agent/`, `modes/`, `mode/` (global and project `.opencode`). YAML frontmatter `permissions` (V2) as well as legacy `permission` and `tools` maps are read; the Markdown body is the system prompt. Also config entries under `agents` (V2) and legacy `agent`, `mode`, `modes` maps (including `prompt`, `model` + `variant`, `disable`, `maxSteps`). Markdown and config definitions with the same id are merged into one agent with multiple sources. |
+| Skills | `<config>/skills`, legacy `<config>/skill`, project `.opencode/skills` and `.opencode/skill`, plus entries of the OpenCode `skills` config array (`"./team-skills"`, absolute/`~/` paths and HTTP catalog URLs; legacy `{ paths, urls }` shape too). Entries pointing into `.claude/` or `.agents/` are ignored. Directory skills (`SKILL.md`, including symlinked skill folders) and flat root `*.md` skills are both detected, including `opencode/autoinvoke` / `disable-model-invocation`. |
+| MCP servers | `mcp.servers` (V2) and the flat `mcp` map (V1) in all scanned config files, remote and local, including `disabled`/`enabled` state and header names. |
+| Plugins | `plugins` arrays (V2, strings and `{ package, options }`), legacy `plugin` arrays (including `[spec, options]` tuples), TUI plugin lists in `cli.json` (`plugins`) and `tui.json(c)` (`plugin`), and auto-discovered local files/packages under `<config>/plugins`, `<config>/plugin`, project `.opencode/plugins` and `.opencode/plugin`. |
+| Tools | `tools` toggles in config files (e.g. `"github*": true`) and custom tool files under `<config>/tool(s)` and project `.opencode/tool(s)` (`*.ts`, `*.js`, `*.mjs`, `*.cjs`). |
+
+Orchestrator-managed skills/resources that are found on disk are marked **managed**; the plugin itself is marked **orchestrator** and cannot be deleted from this tab.
+
+**OpenCode-only scope:** Claude Code plugins/skills and other agent compatibility locations (`~/.claude/skills`, `~/.claude/plugins`, `~/.agents/skills`, project `.claude/skills`, `.agents/skills`, and `skills` config entries under `.claude/` or `.agents/`) are never scanned, never counted in the wizard, and never deleted by individual Delete, Delete all or this tab. Only OpenCode's own config (`<config>/opencode.json(c)`, project `opencode.json(c)` / `.opencode/opencode.json(c)`) and OpenCode folders under `<config>/opencode/` and `.opencode/` are included.
+
+### Agent details
+
+Selecting an agent shows:
+
+- **Sources** — every config file/key (`opencode.json → agents.reviewer`) and Markdown file that defines it, with scope (system/global/project).
+- **System prompt** — the full prompt text (use `Enter` → *View system prompt* or `PageUp`/`PageDown` to read long prompts).
+- **Attached tools & resources** — derived from the agent's effective permission rules (global config rules first, then agent rules) and legacy `tools` maps:
+  - Skills (`skill` action, resource = skill id/pattern)
+  - MCP servers (rules matching a discovered/registered server name or `<server>_*` prefix; unknown prefixes are listed as custom tool actions)
+  - Custom and plugin tools (`orch_tool_<name>`, plugin tool names/wildcards from Orchestrator state, and other non-built-in actions)
+  - Built-in tools (`read`, `edit`, `shell`, `subagent`, …) with resource and effect
+  - Legacy V1 tools (`bash (shell) · on`, `edit · off`)
+  - Denied rules and other wildcard actions (`*`)
+- **Permission rules** — the agent's own rules and the rules inherited from top-level config (`permissions`, legacy `permission`/`tools`).
+
+Skill, MCP, plugin and tool details also show **Referenced by agents**, listing discovered agents whose permissions grant access to that resource.
+
+### First-run cleanup screen
+
+On a fresh install — or whenever `setup.json` is missing or not marked completed — the cleanup screen opens automatically when OpenCode starts on its home screen (it never interrupts an open session). It uses the same scan as the Existing tab and walks you through the discovered items (except the Orchestrator plugin itself) **one at a time**:
+
+- The center pane shows the full item details (agent system prompt and attached tools/skills/MCP, skill path, MCP endpoint, plugin registration, tool source), scrollable with `PageUp`/`PageDown`.
+- Clickable buttons and keys: **Delete** (`d`, per-item confirmation dialog listing exactly what is removed), **Keep** (`k` or `Enter`), **Save** (`s`), **Keep all** (`a`) and **Delete all** (`x`).
+- **Delete** removes the current item from the system and advances to the next undecided item. **Keep** records the item as kept and advances. When no undecided item remains, setup completes automatically.
+- **Save** stores progress in `<config>/orchestrator/setup.json` and closes the wizard into the Existing tab. With undecided items left it resumes automatically on the next OpenCode start (or reopen it any time from Existing with `w`). `Esc` behaves like Save.
+- **Keep all** marks every remaining undecided item as kept and finishes setup.
+- **Delete all** asks for confirmation (it also includes items marked kept earlier), deletes every discovered item except the Orchestrator plugin itself, shows a warning if any item failed, and completes setup.
+- The header shows live counters: undecided · kept · deleted. Progress survives restarts; reopening via `w` resets the review of all still-present items.
+
+### Deleting from the system
+
+Press `d` (or `Enter` → *Delete from system*) on any item in the Existing tab, or use Delete in the cleanup wizard. A confirmation dialog lists exactly what will happen:
+
+- **Agents** — deletes the Markdown file(s) and removes the agent key from `agents` / `agent` / `mode` / `modes` in each config; removes the Orchestrator state entry if the same id is also managed there.
+- **Skills** — deletes the OpenCode skill folder (or flat `.md` file), or removes the catalog URL from the `skills` array. Claude Code / other-agent skills are not shown and are never touched. Managed skills are also removed from Orchestrator state (agents/libraries are detached).
+- **MCP servers** — removes the entry from `mcp.servers` or the flat `mcp` map (and from Orchestrator state if managed).
+- **Plugins** — removes the entry from `plugins` / `plugin` / `cli.json` / `tui.json(c)` or deletes an auto-discovered local plugin file/package; removes the Orchestrator block if managed. The Orchestrator plugin itself is protected.
+- **Tools** — removes the `tools.<name>` toggle from config or deletes the custom tool file.
+
+Safety properties:
+
+- Config files are edited atomically after writing a backup `opencode.json.bak.<timestamp>` next to the original. **Edited configs are rewritten as plain JSON, so comments in JSONC files are dropped** — they remain in the `.bak` file.
+- Empty sections/arrays are pruned; unrelated keys (other agents, MCP servers, plugins, settings) and other config files are untouched.
+- The item list is rescanned immediately after deletion and the TUI asks the OpenCode server to reload (`location.reload()`); OpenCode's config watcher and the Orchestrator state poll also pick up changes.
+- Deletions are real file/config deletions (not moved to trash). Export/share anything you want to keep first.
+
 ## Where data lives
 
 | Path | Content |
 | --- | --- |
 | `<config>/orchestrator/state.json` | Single source of truth for agents, resources, libraries (written atomically by the TUI plugin, permission `0600`). `<config>` resolves to `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`. |
+| `<config>/orchestrator/setup.json` | First-run cleanup progress: `completed`, `kept` keys, `deleted` keys and timestamps (atomic, `0600`). Delete this file to make the cleanup screen appear again on next start. |
 | `<config>/orchestrator/shares/` | Exported agent bundles and share-code files. |
 | `<config>/skills/<skill-id>/` | Installed skills as native OpenCode skill directories (`SKILL.md` + support files). |
 | `<config>/opencode.json` | Plugin registration added by `install.sh` (`plugins` array). |
@@ -234,6 +305,7 @@ The TUI part edits the state file; the server part watches it (400 ms poll) and 
 ```sh
 npm install
 npm run typecheck     # tsc --noEmit
+npm test              # node --test test/*.test.ts (discovery/removal logic)
 ```
 
 Source layout:
@@ -243,8 +315,12 @@ Source layout:
 - `src/shared/install.ts` — URL fetching/detection, skill/catalog/tool/MCP/plugin install helpers, update logic.
 - `src/shared/bundle.ts` — share bundles, share code encode/parse, import conflict handling.
 - `src/shared/ops.ts` — pure state operations (agents, attach/detach, libraries, cascade cleanup).
+- `src/shared/existing.ts` — JSONC/YAML frontmatter parsing, scanning of pre-existing agents/skills/MCP/plugins/tools and their removal from configs and disk.
+- `src/shared/cleanup.ts` — first-run cleanup progress persistence (`<config>/orchestrator/setup.json`).
 - `src/server.ts` — OpenCode server plugin: agent, tool, MCP transforms; state polling; reloads.
 - `src/tui.tsx` — OpenCode TUI plugin (`Plugin.define`, route `orchestrator`, full interface).
+- `test/existing.test.ts` — tests for the Existing scanner/remover.
+- `test/cleanup.test.ts` — tests for cleanup progress persistence.
 
 ## Limitations and notes
 
@@ -254,3 +330,7 @@ Source layout:
 - Plugin blocks rely on the `opencode plugin add/update` CLI and need an OpenCode restart to activate; the allowed tool-name list is manual because third-party plugin tool names cannot be reliably introspected before load.
 - Import overwrites are explicit but not versioned; export a backup bundle before importing conflicting bundles.
 - No backend or network service is included: sharing works by files, compact codes, or any static host you upload a bundle to.
+- The Existing tab and first-run wizard scan only standard OpenCode V2 locations listed above. Claude Code plugins/skills and other-agent compatibility folders (`.claude/`, `.agents/`) are deliberately excluded; macOS managed preferences (`.mobileconfig`/plist policies), Console-shared workspace skills and remote/SSH server configs are not scanned; system-wide config directories are read but usually not writable without elevated permissions.
+- Deleting from Existing removes config entries and local files only. It does not revoke MCP OAuth logins, clear remote skill catalog caches, prune npm package caches, or delete project directories of configured local plugins (only the config entry is removed for those).
+- Deleting a TUI plugin entry from `cli.json` / `tui.json(c)` requires restarting the TUI; removing an agent/plugin from config takes effect on OpenCode's next config reload (or restart).
+- The first-run cleanup screen opens automatically only when OpenCode starts on its home screen; when it starts inside a session it does not interrupt you (open the wizard from Existing with `w`). Fresh installs with no discovered items skip the screen and are marked complete.
