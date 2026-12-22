@@ -12,9 +12,11 @@ A terminal-UI plugin for **OpenCode V2** that turns OpenCode into an agent works
 
 Built for OpenCode's V2 plugin system (server part + TUI part in one package). Tested with `opencode` 2.6.6.
 
-![Demo: first-run cleanup wizard, delete confirmation and Existing tab](assets/demo.gif)
+[![Demo: first-run cleanup wizard, delete confirmation and Existing tab](assets/demo.gif)](assets/demo-1440p.mp4)
 
-<sub>Real TUI recording: first-run cleanup wizard → keep / delete with confirmation → save → Existing inventory.</sub>
+<sub>Real TUI recording: first-run cleanup wizard → keep / delete with confirmation → save → Existing inventory.<br>GIF 1876×1140 · MP4 2560×1440, H.264</sub>
+
+[▶ Watch the 1440p MP4](assets/demo-1440p.mp4)
 
 </div>
 
@@ -54,7 +56,7 @@ Built for OpenCode's V2 plugin system (server part + TUI part in one package). T
 
 ## Demo and screenshots
 
-The GIF at the top shows the full flow from a real OpenCode V2 session: the automatically opened cleanup wizard, a kept item, an agent's system prompt and attached skills/MCP/tools, a delete confirmation, and the saved state in the Existing tab.
+The high-resolution GIF at the top shows the full flow from a real OpenCode V2 session: the automatically opened cleanup wizard, a kept item, an agent's system prompt and attached skills/MCP/tools, a delete confirmation, and the saved state in the Existing tab. Click the GIF to open the **1440p MP4** (`assets/demo-1440p.mp4`, 2560×1440, H.264, ~22 s).
 
 | First-run cleanup wizard | Existing on system |
 | --- | --- |
