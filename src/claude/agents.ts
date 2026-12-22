@@ -1,5 +1,6 @@
 import fs from "node:fs"
 import path from "node:path"
+import { skillName } from "../shared/links.ts"
 import { resolveAgentResources } from "../shared/permissions.ts"
 import { normalizeMcpToolPart, type AgentDef, type State } from "../shared/state.ts"
 import { HostError, agentsDir, readText, writeAtomic } from "./host.ts"
@@ -75,14 +76,15 @@ export function agentTools(agent: AgentDef, state: State): { tools: string[]; sk
   const extra: string[] = []
   const skills: string[] = []
   for (const resource of resolveAgentResources(agent, state)) {
-    if (resource.kind === "skill" && resource.skillId) skills.push(resource.skillId)
+    const skill = skillName(resource)
+    if (skill) skills.push(skill)
     else if (resource.kind === "mcp") extra.push(`mcp__${normalizeMcpToolPart(resource.name)}__*`)
     else if (resource.kind === "tool" && resource.manifest) extra.push(`mcp__${PLUGIN_NAME}__${resource.manifest.name}`)
-    else if (resource.kind === "plugin") extra.push(...(resource.toolNames ?? []))
+    else if (resource.kind === "plugin" || resource.kind === "tool") extra.push(...(resource.toolNames ?? []))
   }
   // MCP tools can be deferred; without ToolSearch the agent could not load them.
   if (extra.length) extra.unshift("ToolSearch")
-  return { tools: Array.from(new Set([...BASE_TOOLS, ...extra])), skills }
+  return { tools: Array.from(new Set([...BASE_TOOLS, ...extra])), skills: Array.from(new Set(skills)) }
 }
 
 export function renderAgent(agent: AgentDef, state: State): string {

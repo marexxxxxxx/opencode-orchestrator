@@ -1,8 +1,8 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import type { Args, Dialog, Reply } from "../../claude-code/types/index.d.ts"
-import { applyBundle, buildBundle, copyToClipboard, encodeShareCode, findImportConflicts, parseBundleText, saveBundleFile, validateBundle, type Bundle } from "../shared/bundle.ts"
+import type { Args, Dialog, Reply, SessionTool } from "../../claude-code/types/index.d.ts"
+import { applyBundle, buildBundle, copyToClipboard, encodeShareCode, findImportConflicts, linkedNames, parseBundleText, saveBundleFile, validateBundle, type Bundle } from "../shared/bundle.ts"
 import { loadCleanupProgress, saveCleanupProgress } from "../shared/cleanup.ts"
 import { executeHttpTool } from "../shared/http-tool.ts"
 import {
@@ -18,12 +18,13 @@ import {
   type Detection,
   type SkillInstall,
 } from "../shared/install.ts"
+import { ensureLink, isLinked, linkId } from "../shared/links.ts"
 import * as ops from "../shared/ops.ts"
 import { loadState, orchestratorDir, saveState, setHostPaths, type Resource, type State } from "../shared/state.ts"
 import { assertFreeAgentId, portableModel, syncAgents } from "./agents.ts"
 import { removeItem, scanClaude, userMcpServer, type ClaudeItem } from "./existing.ts"
 import { HostError, readJson, runClaude, useClaudeHost, writeAtomic } from "./host.ts"
-import { buildView, cleanupDialog, libraryBlocksDialog } from "./view.ts"
+import { buildView, cleanupDialog, libraryBlocksDialog, linkCandidates } from "./view.ts"
 
 type Pending = { detection: Detection | { kind: "marketplace"; source: string } } | { bundle: Bundle }
 type Done = Extract<Reply, { ok: true }>
@@ -219,6 +220,7 @@ function recordPlugin(state: State, id: string, url: string | undefined): string
 
 function share(state: State, agentId: string): Done {
   const bundle = buildBundle(state, agentId)
+  const linked = linkedNames(state, agentId)
   const plugins = bundle.resources.filter((resource) => resource.kind === "plugin")
   const withHeaders = bundle.resources.filter((resource) => resource.kind === "mcp" && resource.headers)
   const toolsWithHeaders = bundle.resources.filter((resource) => resource.manifest?.request.headers)
@@ -240,6 +242,7 @@ function share(state: State, agentId: string): Done {
         `Code: ${codeFile}`,
         ...(withHeaders.length ? [`Left out: header values of ${withHeaders.map((resource) => resource.name).join(", ")}. The recipient sets their own.`] : []),
         ...(toolsWithHeaders.length ? [`Check before sharing: ${toolsWithHeaders.map((resource) => resource.name).join(", ")} send headers, which are part of the bundle.`] : []),
+        ...(linked.length ? [`Not included, because it was not installed through Orchestrator: ${linked.join(", ")}.`] : []),
         ...(plugins.length ? [`Named but not included: plugins ${plugins.map((resource) => resource.name).join(", ")}.`] : []),
       ],
       actions: [],
@@ -323,6 +326,12 @@ function openItems(items: ClaudeItem[], kept: string[]): ClaudeItem[] {
 
 function removeExisting(state: State, item: ClaudeItem, cwd: string): void {
   removeItem(item, cwd)
+  const link = item.link && linkId(item.link.kind, item.link.name)
+  // Another scope can hold one of the same name, which agents then go on using.
+  if (link && state.resources[link] && !scanClaude(state, cwd).items.some((one) => one.link?.kind === item.link?.kind && one.link?.name === item.link?.name)) {
+    ops.removeResource(state, link)
+    commit(state)
+  }
   if (!item.isManaged) return
   if (item.kind === "agent") ops.deleteAgent(state, path.basename(item.target ?? "", ".md"))
   else ops.removeResource(state, `${item.kind}:${item.name}`)
@@ -362,9 +371,24 @@ function cleanup(command: string, state: State, args: Args, cwd: string): Done {
 
 /* Building blocks */
 
+const NOT_OWNED = "This was not installed through Orchestrator, so it is not changed here."
+
+/** Makes an item of the system attachable the moment it is attached. */
+function linkIfNeeded(state: State, id: string, args: Args, cwd: string): void {
+  if (!id || state.resources[id]) return
+  const link = linkCandidates(scanClaude(state, cwd).items, sessionTools(args), state).find((one) => one.id === id)
+  if (!link) throw new HostError("This item is gone. Open the tab again.")
+  ensureLink(state, link)
+}
+
+function sessionTools(args: Args): SessionTool[] {
+  return JSON.parse(str(args, "sessionTools") || "[]") as SessionTool[]
+}
+
 async function updateBlock(state: State, id: string): Promise<string> {
   const resource = state.resources[id]
   if (!resource) throw new HostError("Unknown building block.")
+  if (isLinked(resource)) throw new HostError(NOT_OWNED)
   if (resource.kind === "plugin") {
     runClaude(["plugin", "update", "--", resource.name])
     return `Updated ${resource.name}. Run /reload-plugins to load it.`
@@ -379,6 +403,7 @@ function editBlock(state: State, args: Args): string {
   const id = str(args, "block")
   const resource = state.resources[id]
   if (!resource) throw new HostError("Unknown building block.")
+  if (isLinked(resource)) throw new HostError(NOT_OWNED)
   if (resource.kind === "tool") ops.setToolDescription(state, id, str(args, "description"))
   if (resource.kind === "plugin") {
     const toolNames = str(args, "toolNames").split(/[\s,]+/).filter(Boolean)
@@ -400,6 +425,11 @@ function editBlock(state: State, args: Args): string {
 function removeBlock(state: State, id: string): string {
   const resource = state.resources[id]
   if (!resource) throw new HostError("Unknown building block.")
+  if (isLinked(resource)) {
+    ops.removeResource(state, id)
+    commit(state)
+    return `Unlinked ${resource.name}. It stays on this system.`
+  }
   if (resource.kind === "mcp" && userMcpServer(resource.name) !== undefined) {
     runClaude(["mcp", "remove", "--scope", "user", "--", resource.name])
   }
@@ -444,6 +474,7 @@ async function perform(command: string, state: State, args: Args, cwd: string): 
     case "agent.detach": {
       const isAttach = command === "agent.attach"
       const agent = str(args, "agent")
+      if (isAttach) linkIfNeeded(state, str(args, "block"), args, cwd)
       if (args.library) (isAttach ? ops.attachLibraryToAgent : ops.detachLibraryFromAgent)(state, agent, str(args, "library"))
       else (isAttach ? ops.attachToAgent : ops.detachFromAgent)(state, agent, str(args, "block"))
       commit(state)
@@ -465,6 +496,7 @@ async function perform(command: string, state: State, args: Args, cwd: string): 
       return said("Library deleted.")
     case "library.toggle": {
       const [library, block] = [str(args, "library"), str(args, "block")]
+      linkIfNeeded(state, block, args, cwd)
       if (!ops.addResourceToLibrary(state, library, block)) ops.removeResourceFromLibrary(state, library, block)
       commit(state)
       return args.stay === true ? { ok: true, dialog: libraryBlocksDialog(state, state.libraries[library]) } : said("Library saved.")
@@ -529,7 +561,7 @@ export async function run(command: string, args: Args, cwd: string): Promise<Rep
     return {
       ...done,
       message: [done.message, ...warnings].filter(Boolean).join(" ") || undefined,
-      view: buildView(fresh, items, loadCleanupProgress().completed),
+      view: buildView(fresh, items, loadCleanupProgress().completed, sessionTools(args)),
       tools: tools(fresh),
     }
   } catch (error) {

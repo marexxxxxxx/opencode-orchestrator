@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import { gunzipSync, gzipSync } from "node:zlib"
+import { isLinked } from "./links.ts"
 import { resolveAgentResources } from "./permissions.ts"
 import {
   BUNDLE_FORMAT,
@@ -41,7 +42,8 @@ export function buildBundle(state: State, agentId: string): Bundle {
     .filter((library): library is Library => Boolean(library))
     .map((library) => ({ ...library, resourceIds: [...library.resourceIds] }))
   const resourceMap = new Map<string, Resource>()
-  for (const resource of resolveAgentResources(agent, state)) resourceMap.set(resource.id, resource)
+  // Links stay behind: what they point to belongs to someone else and is not Orchestrator's to pass on.
+  for (const resource of resolveAgentResources(agent, state)) if (!isLinked(resource)) resourceMap.set(resource.id, resource)
   const resources: BundleResource[] = []
   for (const resource of resourceMap.values()) {
     const copy: BundleResource = JSON.parse(JSON.stringify(resource)) as BundleResource
@@ -64,6 +66,12 @@ export function buildBundle(state: State, agentId: string): Bundle {
     libraries,
     resources,
   }
+}
+
+/** Names of what an agent uses but its bundle leaves out. */
+export function linkedNames(state: State, agentId: string): string[] {
+  const agent = state.agents[agentId]
+  return agent ? resolveAgentResources(agent, state).filter(isLinked).map((resource) => resource.name) : []
 }
 
 export function validateBundle(raw: unknown): Bundle {
@@ -92,6 +100,7 @@ export function validateBundle(raw: unknown): Bundle {
     if (typeof res.id !== "string" || !res.id.startsWith(`${kind}:`)) {
       throw new InstallError(`Bundle resource has an invalid id for kind ${kind}.`)
     }
+    if (isLinked({ id: res.id, kind })) continue
     const resource: BundleResource = {
       ...(res as unknown as BundleResource),
       installedAt: typeof res.installedAt === "string" ? res.installedAt : nowIso(),

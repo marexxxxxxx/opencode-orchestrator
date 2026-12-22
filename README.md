@@ -157,6 +157,8 @@ From a checkout: `claude --plugin-dir ./claude-code`. Open it with `/orchestrato
 | Not removable | Orchestrator itself | Also built-in, organization and claude.ai plugins and skills |
 | Data | `<config>/orchestrator/` | `~/.claude/orchestrator/` |
 
+**What the tabs list:** building blocks installed through Orchestrator first, then everything else Claude Code can use: skills, agents and commands from your folders, the project, plugins and claude.ai, all plugins, the session's built-in tools, and every configured or connected MCP server with its tools. The tag says where an item comes from. Skills, commands, MCP servers and tools can be attached right there or from an agent's **Attach** list. They are then tagged `linked`: **Unlink** detaches them and never deletes anything, and shared bundles leave them out. A linked project skill works only in its project. Skills with `disable-model-invocation` cannot be attached, and a plugin is attached through its skills and MCP servers.
+
 **Moving agents between the two:** share codes, bundle files and URLs work in both directions, and **Copy from OpenCode** on the Agents tab takes an agent straight from this machine. Skills, HTTP tools and MCP servers come along; plugins do not. `anthropic/<model>` and `<model>` are translated; a model the other side lacks becomes "inherited". Bundles made in Claude Code leave out MCP header values.
 
 **Limits:** agent files made by Orchestrator are overwritten on the next change, so edit them in the pane. `primary`/`subagent` has no counterpart in Claude Code. HTTP tools are visible to the main session as well as to the agents that have them attached.
@@ -167,15 +169,17 @@ Top bar shows global counts. Tabs are switched with `1`–`9` or `←`/`→`.
 
 | Key | Tab | Action |
 | --- | --- | --- |
-| `1` | Agents | List of agents with mode, block count and libraries |
-| `2` | Skills | Installed skill blocks |
-| `3` | Tools | Installed custom HTTP tool blocks |
-| `4` | MCP | Registered remote MCP servers |
-| `5` | Plugins | Installed plugin blocks with allowed tool names |
+| `1` | Agents | List of agents with mode, block count and libraries, then the other agents on this system |
+| `2` | Skills | Skill blocks, then the other skills on this system |
+| `3` | Tools | Custom HTTP tool blocks, then the tool files and tool settings on this system |
+| `4` | MCP | Registered remote MCP servers, then the other configured ones |
+| `5` | Plugins | Plugin blocks with allowed tool names, then the other installed plugins |
 | `6` | Libraries | Block collections |
 | `7` | Install | Paste a URL to install a building block |
 | `8` | Import | Paste a share code, bundle URL or file path |
 | `9` | Existing | Pre-existing/legacy OpenCode agents, skills, MCP servers, plugins and tools |
+
+Rows tagged `existing` were not installed through Orchestrator. You can view and delete them, and attach them to agents or libraries. An attached one is tagged `linked`: Orchestrator only grants it to agents, so `d` unlinks it and never deletes its files, and shared bundles leave it out. Tool settings and skill catalog URLs cannot be attached.
 
 Global keys: `↑`/`↓` select, `Enter` open the action menu, `PageUp`/`PageDown` scroll the details pane, `h` help, `Esc` go back / close dialogs, `s` share the selected agent on the Agents tab.
 

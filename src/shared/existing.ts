@@ -6,6 +6,7 @@
  * Everything here is synchronous because it runs in the TUI process against
  * the local filesystem (same config directory as the server plugin).
  */
+import { linkId, linkTargetOf, withoutLinks } from "./links.ts"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -1687,7 +1688,9 @@ export function emptyExistingScan(): ExistingScanResult {
   return { items: [], warnings: [], scannedAt: new Date(0).toISOString(), cwd: process.cwd(), configDir: opencodeConfigDir() }
 }
 
-export function scanExisting(state?: State): ExistingScanResult {
+export function scanExisting(fullState?: State): ExistingScanResult {
+  // A linked item is still not managed by Orchestrator.
+  const state = fullState && withoutLinks(fullState)
   const warnings: string[] = []
   const configs = loadConfigs(warnings)
   const { definitions, warnings: agentWarnings } = scanAgentDefinitions(configs)
@@ -2310,6 +2313,9 @@ export function removeExisting(item: ExistingItem, state: State): ExistingRemova
       break
     }
   }
+
+  const target = linkTargetOf(item)
+  if (target) dropStateResources([linkId(target.kind, target.name)])
 
   return { nextState: draft, stateChanged, removedPaths, editedConfigs, backups, warnings }
 }

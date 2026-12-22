@@ -110,3 +110,11 @@ test('an installed HTTP tool is registered and runs through the CLI', async ($, 
   expect(ran.result).toBe('sunny')
   expect(calls.at(-1)).toEqual({ cmd: 'tool.run', args: { tool: 'weather', input: '{"city":"Berlin"}' } })
 })
+
+test('the tools of the session go along with a command', async ($, on) => {
+  const calls = host(on, () => ({ ok: true, view, tools: [] }))
+  on('tool.list', () => ({ value: [{ name: 'Read', description: 'Reads a file', mcp: false }] }))
+  await $.command.run(COMMAND)
+
+  expect(JSON.parse(String(calls.at(-1)?.args.sessionTools))).toEqual([{ name: 'Read', description: 'Reads a file', isPlugin: false }])
+})
