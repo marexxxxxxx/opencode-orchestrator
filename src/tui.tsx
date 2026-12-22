@@ -3341,8 +3341,7 @@ export default Plugin.define({
           </box>
           <box paddingX={2} backgroundColor={theme.background.raised.base}>
             <text fg={theme.text.faint} wrapMode="word">
-              Delete removes the item from the system (config backups are written). Keep leaves it untouched. Save stores
-              your progress and exits — the wizard resumes on the next OpenCode start; Keep all / Delete all finish now.
+              Delete removes the item from the system · Keep leaves it · Save stores progress &amp; exits · Keep all / Delete all finish now.
             </text>
           </box>
           <box height={1} />
