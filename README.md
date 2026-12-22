@@ -19,6 +19,7 @@ Built for OpenCode's V2 plugin system (server part + TUI part in one package). T
 | Updates | `u` re-downloads a skill/tool/MCP block from its source and replaces it in place; plugin blocks run `opencode plugin update`. |
 | Sharing | Share an agent as a bundle file (`.ocorch.json`), a compact share code (`ocorch:v1:…`, also saved as `.ocorch.txt`), or a hosted URL. Import accepts all three. |
 | Existing on system | Tab `9` scans pre-existing/legacy agents, skills, MCP servers, plugins and tool settings in OpenCode config files and folders. Shows each agent's system prompt and the tools, skills and MCP servers attached to it via permissions; deletes them from the system (`d`) with config backups. |
+| First-run cleanup | On a fresh install (pending cleanup progress) a cleanup screen opens automatically: go through the discovered items one by one, delete or keep each, with **Save**, **Keep all** and **Delete all** buttons. Progress is stored in `<config>/orchestrator/setup.json`; Save resumes on the next start. |
 | Easy install | `./install.sh` registers the plugin in the local OpenCode config; `uninstall.sh` removes it. |
 
 ## Requirements
@@ -108,7 +109,8 @@ Global keys: `↑`/`↓` select, `Enter` open the action menu, `PageUp`/`PageDow
 | Libraries | `a` new library · `e` edit · `m` manage blocks · `t` attach whole library · `x` detach library · `d` delete |
 | Install | `a` or `i` paste URL |
 | Import | `a` paste share code / URL / path · `i` install a building block instead |
-| Existing | `d` delete from system · `Enter` action menu (view system prompt, delete, rescan) · `r` rescan |
+| Existing | `d` delete from system · `Enter` action menu (view system prompt, delete, rescan) · `r` rescan · `w` open cleanup wizard |
+| Cleanup wizard | `d` delete current item (confirmed) · `k`/`Enter` keep current item · `PageUp`/`PageDown` scroll · `s` save & exit (resumes next start) · `a` keep all · `x` delete all · `Esc` save & exit |
 
 The system prompt editor is multi-line: `Enter` or `Ctrl+S` saves, `Ctrl+J` (or `Alt+Enter`) inserts a new line, `Esc` cancels.
 
@@ -255,9 +257,21 @@ Selecting an agent shows:
 
 Skill, MCP, plugin and tool details also show **Referenced by agents**, listing discovered agents whose permissions grant access to that resource.
 
+### First-run cleanup screen
+
+On a fresh install — or whenever `setup.json` is missing or not marked completed — the cleanup screen opens automatically when OpenCode starts on its home screen (it never interrupts an open session). It uses the same scan as the Existing tab and walks you through the discovered items (except the Orchestrator plugin itself) **one at a time**:
+
+- The center pane shows the full item details (agent system prompt and attached tools/skills/MCP, skill path, MCP endpoint, plugin registration, tool source), scrollable with `PageUp`/`PageDown`.
+- Clickable buttons and keys: **Delete** (`d`, per-item confirmation dialog listing exactly what is removed), **Keep** (`k` or `Enter`), **Save** (`s`), **Keep all** (`a`) and **Delete all** (`x`).
+- **Delete** removes the current item from the system and advances to the next undecided item. **Keep** records the item as kept and advances. When no undecided item remains, setup completes automatically.
+- **Save** stores progress in `<config>/orchestrator/setup.json` and closes the wizard into the Existing tab. With undecided items left it resumes automatically on the next OpenCode start (or reopen it any time from Existing with `w`). `Esc` behaves like Save.
+- **Keep all** marks every remaining undecided item as kept and finishes setup.
+- **Delete all** asks for confirmation (it also includes items marked kept earlier), deletes every discovered item except the Orchestrator plugin itself, shows a warning if any item failed, and completes setup.
+- The header shows live counters: undecided · kept · deleted. Progress survives restarts; reopening via `w` resets the review of all still-present items.
+
 ### Deleting from the system
 
-Press `d` (or `Enter` → *Delete from system*) on any item. A confirmation dialog lists exactly what will happen:
+Press `d` (or `Enter` → *Delete from system*) on any item in the Existing tab, or use Delete in the cleanup wizard. A confirmation dialog lists exactly what will happen:
 
 - **Agents** — deletes the Markdown file(s) and removes the agent key from `agents` / `agent` / `mode` / `modes` in each config; removes the Orchestrator state entry if the same id is also managed there.
 - **Skills** — deletes the skill folder (or flat `.md` file), or removes the catalog URL from the `skills` array. Skills in `~/.claude/skills` / `~/.agents/skills` are shared with Claude Code and other agents; the dialog warns about this. Managed skills are also removed from Orchestrator state (agents/libraries are detached).
@@ -277,6 +291,7 @@ Safety properties:
 | Path | Content |
 | --- | --- |
 | `<config>/orchestrator/state.json` | Single source of truth for agents, resources, libraries (written atomically by the TUI plugin, permission `0600`). `<config>` resolves to `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`. |
+| `<config>/orchestrator/setup.json` | First-run cleanup progress: `completed`, `kept` keys, `deleted` keys and timestamps (atomic, `0600`). Delete this file to make the cleanup screen appear again on next start. |
 | `<config>/orchestrator/shares/` | Exported agent bundles and share-code files. |
 | `<config>/skills/<skill-id>/` | Installed skills as native OpenCode skill directories (`SKILL.md` + support files). |
 | `<config>/opencode.json` | Plugin registration added by `install.sh` (`plugins` array). |
@@ -299,9 +314,11 @@ Source layout:
 - `src/shared/bundle.ts` — share bundles, share code encode/parse, import conflict handling.
 - `src/shared/ops.ts` — pure state operations (agents, attach/detach, libraries, cascade cleanup).
 - `src/shared/existing.ts` — JSONC/YAML frontmatter parsing, scanning of pre-existing agents/skills/MCP/plugins/tools and their removal from configs and disk.
+- `src/shared/cleanup.ts` — first-run cleanup progress persistence (`<config>/orchestrator/setup.json`).
 - `src/server.ts` — OpenCode server plugin: agent, tool, MCP transforms; state polling; reloads.
 - `src/tui.tsx` — OpenCode TUI plugin (`Plugin.define`, route `orchestrator`, full interface).
-- `test/existing.test.ts` — tests for the Existing tab scanner/remover.
+- `test/existing.test.ts` — tests for the Existing scanner/remover.
+- `test/cleanup.test.ts` — tests for cleanup progress persistence.
 
 ## Limitations and notes
 
@@ -314,3 +331,4 @@ Source layout:
 - The Existing tab scans the standard OpenCode V2 locations listed above. macOS managed preferences (`.mobileconfig`/plist policies), Console-shared workspace skills and remote/SSH server configs are not scanned; system-wide config directories are read but usually not writable without elevated permissions.
 - Deleting from Existing removes config entries and local files only. It does not revoke MCP OAuth logins, clear remote skill catalog caches, prune npm package caches, or delete project directories of configured local plugins (only the config entry is removed for those).
 - Deleting a TUI plugin entry from `cli.json` / `tui.json(c)` requires restarting the TUI; removing an agent/plugin from config takes effect on OpenCode's next config reload (or restart).
+- The first-run cleanup screen opens automatically only when OpenCode starts on its home screen; when it starts inside a session it does not interrupt you (open the wizard from Existing with `w`). Fresh installs with no discovered items skip the screen and are marked complete.
