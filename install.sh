@@ -112,7 +112,7 @@ if already:
     print(f"Already registered in {config_file}: {target}")
     sys.exit(0)
 
-plugins = [e for e in plugins if not (entry_path(e) in ("opencode-orchestrator", "./opencode-orchestrator", "plugins/opencode-orchestrator"))]
+plugins = [e for e in plugins if not (entry_path(e) in ("opencode-orchestrator", "opencode-orchestrator-tui", "./opencode-orchestrator", "plugins/opencode-orchestrator"))]
 plugins.append(target)
 data["plugins"] = plugins
 

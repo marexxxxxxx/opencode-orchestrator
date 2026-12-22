@@ -12,11 +12,11 @@ A terminal-UI plugin for **OpenCode V2** that turns OpenCode into an agent works
 
 Built for OpenCode's V2 plugin system (server part + TUI part in one package). Tested with `opencode` 2.6.6.
 
-[![Demo: first-run cleanup wizard, delete confirmation and Existing tab](assets/demo.gif)](assets/demo-1440p.mp4)
+[![Demo: first-run cleanup wizard, delete confirmation and Existing tab](https://raw.githubusercontent.com/marexxxxxxx/opencode-orchestrator/main/assets/demo.gif)](https://github.com/marexxxxxxx/opencode-orchestrator/blob/main/assets/demo-1440p.mp4)
 
 <sub>Real TUI recording: first-run cleanup wizard → keep / delete with confirmation → save → Existing inventory.<br>GIF 1876×1140 · MP4 2560×1440, H.264</sub>
 
-[▶ Watch the 1440p MP4](assets/demo-1440p.mp4)
+[▶ Watch the 1440p MP4](https://github.com/marexxxxxxx/opencode-orchestrator/blob/main/assets/demo-1440p.mp4)
 
 </div>
 
@@ -60,7 +60,7 @@ The high-resolution GIF at the top shows the full flow from a real OpenCode V2 s
 
 | First-run cleanup wizard | Existing on system |
 | --- | --- |
-| ![Cleanup wizard showing release-bot prompt, attached skills and MCP servers, and the Delete / Keep / Save / Keep all / Delete all buttons](assets/screenshot-cleanup.png) | ![Existing tab listing discovered OpenCode agents, skills, MCP servers, plugins and tools with the selected agent's details](assets/screenshot-existing.png) |
+| ![Cleanup wizard showing release-bot prompt, attached skills and MCP servers, and the Delete / Keep / Save / Keep all / Delete all buttons](https://raw.githubusercontent.com/marexxxxxxx/opencode-orchestrator/main/assets/screenshot-cleanup.png) | ![Existing tab listing discovered OpenCode agents, skills, MCP servers, plugins and tools with the selected agent's details](https://raw.githubusercontent.com/marexxxxxxx/opencode-orchestrator/main/assets/screenshot-existing.png) |
 
 ## Requirements
 
@@ -106,14 +106,25 @@ Add the package directory (or a published package name) to the `plugins` array i
 }
 ```
 
+Or, once published: `"plugins": ["opencode-orchestrator-tui"]`.
+
 One entry loads both parts: OpenCode loads the server part (`.`) and the TUI loads the `./tui` part of the plugins its server loads. Restart the server and TUI afterwards.
 
 ### From npm
 
-> [!WARNING]
-> This repository has **not** published a package to npm. The npm name `opencode-orchestrator` is currently used by a different project — do not run `opencode plugin add opencode-orchestrator` expecting this plugin until this repository publishes under a distinct package name (for example a scoped name).
+Published as **`opencode-orchestrator-tui`**:
 
-The package itself is ready for npm (`package.json` exports `.` and `./tui`, `files` lists `src`, scripts and docs); the local install script is the supported path today.
+```sh
+opencode plugin add opencode-orchestrator-tui
+opencode service restart
+```
+
+Restart the OpenCode TUI afterwards. Open Orchestrator with `/orchestrator` (alias `/orch`).
+
+> [!NOTE]
+> If npm reports that the package does not exist yet, the first npm release has not been published by the maintainer yet — use the local checkout install above in the meantime. Maintainer release steps are in [PUBLISHING.md](PUBLISHING.md).
+
+The package is prepared as an npm package (`package.json` exports `.` and `./tui`, `files` lists `src`, scripts and docs).
 
 ### Uninstall
 
@@ -122,7 +133,7 @@ The package itself is ready for npm (`package.json` exports `.` and `./tui`, `fi
 ./uninstall.sh --purge  # also removes <config>/orchestrator (state, shares, setup progress)
 ```
 
-Installed skills under `<config>/skills/` are native OpenCode skills and are intentionally kept. If you installed from npm, also run `opencode plugin remove <package>`. Restart OpenCode afterwards.
+Installed skills under `<config>/skills/` are native OpenCode skills and are intentionally kept. If you installed from npm, also run `opencode plugin remove opencode-orchestrator-tui`. Restart OpenCode afterwards.
 
 ## Using the TUI
 
@@ -365,7 +376,8 @@ Source layout:
 - `src/tui.tsx` — OpenCode TUI plugin (`Plugin.define`, route `orchestrator`, full interface).
 - `test/existing.test.ts` — tests for the Existing scanner/remover (including ignored Claude Code / other-agent paths).
 - `test/cleanup.test.ts` — tests for cleanup progress persistence.
-- `assets/` — demo GIF and screenshots captured from a real TUI session.
+- `assets/` — demo GIF, 1440p MP4 and screenshots captured from a real TUI session (referenced with absolute GitHub URLs so they also render on npmjs.com).
+- `PUBLISHING.md` — maintainer checklist for publishing `opencode-orchestrator-tui` to npm (manual first release + trusted publishing workflow).
 
 ## Limitations and notes
 
