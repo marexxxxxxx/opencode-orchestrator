@@ -4,3 +4,6 @@ node_modules/
 shares/
 *.ocorch.json
 *.ocorch.txt
+# Written by Claude Code when it loads the plugin from this folder
+claude-code/.claude-plugin/types/
+claude-code/tsconfig.json

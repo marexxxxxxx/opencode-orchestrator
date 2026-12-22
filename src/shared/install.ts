@@ -279,6 +279,8 @@ export interface CatalogEntry {
   name: string
   version?: string | number
   files: string[]
+  /** Folder below the base URL when it is not the name itself (skills in a GitHub repository). */
+  dir?: string
 }
 
 export interface CatalogInstall {
@@ -334,7 +336,112 @@ export function parseCatalog(json: unknown, catalogUrl: string): CatalogInstall 
   return { catalogUrl, baseUrl: catalogBaseFromUrl(catalogUrl), entries }
 }
 
+/* `npx skills add <repo> --skill <name>`: read, never executed. */
+
+export interface SkillsCommand {
+  source: string
+  /** Empty means every skill in the source. */
+  skills: string[]
+}
+
+/** Understands a pasted `npx skills add …` line (also bunx, pnpm dlx, yarn dlx). Undefined for anything else. */
+export function parseSkillsCommand(input: string): SkillsCommand | undefined {
+  const words = input.trim().replace(/^\$\s+/, "").split(/\s+/).map((word) => word.replace(/^(["'])(.*)\1$/, "$2"))
+  const start = words.findIndex((word) => /^skills(@[\w.-]+)?$/.test(word))
+  if (start < 1 || !/^(npx|bunx|pnpx|pnpm|yarn|bun|npm)$/.test(words[0]) || !/^(add|a|install|i)$/.test(words[start + 1] ?? "")) return undefined
+  let source = ""
+  const skills: string[] = []
+  let flag = ""
+  for (const word of words.slice(start + 2)) {
+    if (word.startsWith("-")) {
+      const [name, value] = word.split(/=(.*)/s)
+      flag = name
+      if (value && (flag === "--skill" || flag === "-s")) skills.push(value.replace(/^(["'])(.*)\1$/, "$2"))
+    } else if (flag === "--skill" || flag === "-s") skills.push(word)
+    else if (flag === "--agent" || flag === "-a") continue
+    else if (!source) source = word
+  }
+  if (!source) throw new InstallError("The skills command names no repository, e.g. npx skills add owner/repo --skill name")
+  const short = source.match(/^([\w.-]+\/[\w.-]+)@([\w.-]+)$/)
+  if (short) {
+    source = short[1]
+    skills.push(short[2])
+  }
+  return { source, skills: skills.includes("*") ? [] : Array.from(new Set(skills)) }
+}
+
+interface SkillsRepo {
+  repo: string
+  ref: string
+  /** Only skills in this folder; empty for the whole repository. */
+  folder: string
+}
+
+function parseSkillsRepo(source: string): SkillsRepo | undefined {
+  const match = source
+    .replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//i, "")
+    .replace(/^github:/i, "")
+    .match(/^([\w-][\w.-]*)\/([\w.-]+?)(?:\.git)?(?:\/tree\/([^/#?]+)(?:\/([^#?]*?))?)?\/?(?:#([^#?]+))?$/)
+  if (!match) return undefined
+  return { repo: `${match[1]}/${match[2]}`, ref: match[3] ?? match[5] ?? "HEAD", folder: decodeURIComponent(match[4] ?? "") }
+}
+
+const MAX_REPO_SKILL_FILES = 100
+/** Skill files are stored and shared as text. */
+const BINARY_FILE = /\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|tgz|woff2?|ttf|otf|mp[34]|mov|wav|docx|xlsx|pptx|pyc|wasm)$/i
+
+const encodePath = (value: string): string => value.split("/").map(encodeURIComponent).join("/")
+
+async function fetchRepoCatalog(source: string): Promise<CatalogInstall> {
+  const parsed = parseSkillsRepo(source)
+  if (!parsed) throw new InstallError(`Only GitHub repositories are supported for skills: ${source}`)
+  const { repo, ref, folder } = parsed
+  const fetched = await fetchURL(`https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`)
+  if (fetched.status === 403 || fetched.status === 429) {
+    throw new InstallError("GitHub's limit for anonymous requests is reached. Try again within the hour.")
+  }
+  if (!fetched.ok) throw new InstallError(`Could not read github.com/${repo} (${fetched.status}). Is it public, and is "${ref}" right?`)
+  const { tree } = JSON.parse(fetched.text) as { tree?: Array<{ path: string; type: string; mode: string }> }
+  const paths = (tree ?? []).filter((item) => item.type === "blob" && item.mode !== "120000").map((item) => item.path)
+  const dirs = paths
+    .filter((file) => file === "SKILL.md" || file.endsWith("/SKILL.md"))
+    .map((file) => file.slice(0, -"SKILL.md".length).replace(/\/$/, ""))
+    .filter((dir) => !folder || dir === folder || dir.startsWith(`${folder}/`))
+  const entries = new Map<string, CatalogEntry>()
+  for (const dir of dirs.sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b))) {
+    const name = dir.split("/").pop() || repo.split("/")[1]
+    if (entries.has(name) || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) continue
+    const nested = dirs.filter((other) => other !== dir && (!dir || other.startsWith(`${dir}/`)))
+    const files = paths
+      .filter((file) => (!dir || file.startsWith(`${dir}/`)) && !nested.some((other) => file.startsWith(`${other}/`)))
+      .map((file) => (dir ? file.slice(dir.length + 1) : file))
+      .filter((file) => !BINARY_FILE.test(file) && !/(^|\/)\.git/.test(file) && normalizeRelative(file) === file)
+    entries.set(name, { name, files, dir })
+  }
+  if (!entries.size) throw new InstallError(`No SKILL.md found in github.com/${repo}${folder ? `/${folder}` : ""}.`)
+  return {
+    catalogUrl: `https://github.com/${repo}${ref !== "HEAD" || folder ? `/tree/${ref}${folder ? `/${encodePath(folder)}` : ""}` : ""}`,
+    baseUrl: `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(ref)}/`,
+    entries: Array.from(entries.values()),
+  }
+}
+
+async function detectSkillsCommand(command: SkillsCommand): Promise<Detection> {
+  const catalog = await fetchRepoCatalog(command.source)
+  if (command.skills.length) {
+    const missing = command.skills.filter((skill) => !catalog.entries.some((entry) => entry.name === skill))
+    if (missing.length) {
+      throw new InstallError(`Not in ${catalog.catalogUrl}: ${missing.join(", ")}. Available: ${catalog.entries.map((entry) => entry.name).join(", ")}`)
+    }
+    catalog.entries = catalog.entries.filter((entry) => command.skills.includes(entry.name))
+  }
+  if (catalog.entries.length > 1) return { kind: "skill-catalog", catalog }
+  return { kind: "skill", skill: await buildCatalogSkill(catalog, catalog.entries[0]) }
+}
+
 export async function fetchCatalog(catalogUrl: string): Promise<{ install: CatalogInstall; raw: unknown }> {
+  // Skills installed from a repository are updated from it.
+  if (/^https:\/\/github\.com\//.test(catalogUrl)) return { install: await fetchRepoCatalog(catalogUrl), raw: undefined }
   const fetched = await fetchURL(catalogUrl)
   if (!fetched.ok) throw new InstallError(`Could not download skill catalog (${fetched.status}) from ${catalogUrl}`)
   let json: unknown
@@ -351,11 +458,15 @@ export async function buildCatalogSkill(catalog: CatalogInstall, entry: CatalogE
   if (!mainFile) {
     throw new InstallError(`Catalog skill "${entry.name}" must contain SKILL.md or ${entry.name}.md.`)
   }
+  if (entry.dir !== undefined && entry.files.length > MAX_REPO_SKILL_FILES) {
+    throw new InstallError(`Skill "${entry.name}" has ${entry.files.length} files; at most ${MAX_REPO_SKILL_FILES} are supported.`)
+  }
   const files: Record<string, string> = {}
   for (const file of entry.files) {
     const relative = normalizeRelative(file)
     if (!relative) throw new InstallError(`Unsafe file path in catalog: ${file}`)
-    const fileUrl = new URL(`${entry.name}/${relative}`, catalog.baseUrl).toString()
+    const location = entry.dir === undefined ? `${entry.name}/${relative}` : encodePath(entry.dir ? `${entry.dir}/${relative}` : relative)
+    const fileUrl = new URL(location, catalog.baseUrl).toString()
     const fetched = await fetchURL(fileUrl)
     if (!fetched.ok) {
       throw new InstallError(`Could not download ${relative} for skill "${entry.name}" (${fetched.status}).`)
@@ -559,13 +670,16 @@ async function tryCatalogCandidate(urls: string[]): Promise<CatalogInstall | und
 
 /**
  * Detects what a user-supplied URL points to and prepares installable data.
- * Supports: SKILL.md / markdown skills, skill catalogs (index.json), custom HTTP
+ * Supports: `npx skills add` commands, SKILL.md / markdown skills, skill catalogs (index.json), custom HTTP
  * tool manifests, MCP endpoints/manifests, OpenCode plugin npm/GitHub URLs and
  * agent share bundles.
  */
 export async function detectSource(rawInput: string): Promise<Detection> {
   const input = rawInput.trim()
   if (!input) throw new InstallError("Please enter a URL.")
+
+  const command = parseSkillsCommand(input)
+  if (command) return detectSkillsCommand(command)
 
   if (/^(github:|git\+ssh:|git\+https:|npm:)/i.test(input)) {
     return { kind: "plugin", spec: input, url: input }

@@ -1169,7 +1169,7 @@ export default Plugin.define({
       const url = await prompt({
         title: "Install from URL",
         description:
-          "Paste a SKILL.md, skill catalog index.json, tool manifest JSON, MCP endpoint (/mcp), npm/GitHub plugin page or agent bundle URL. Type is detected automatically.",
+          "Paste a SKILL.md, skill catalog index.json, tool manifest JSON, MCP endpoint (/mcp), npm/GitHub plugin page or agent bundle URL, or an \"npx skills add owner/repo --skill name\" command. Type is detected automatically.",
         placeholder: "https://…",
       })
       if (url === undefined || !url.trim()) return
@@ -2084,7 +2084,7 @@ export default Plugin.define({
           "AGENTS (1): a new agent · p edit system prompt · e edit details (name, description, mode, model) · t attach block or library · x detach · s share (bundle + code) · d delete",
           "BUILDING BLOCKS (2-5): a install from URL · t attach to an agent · l add to a library · u update from source · e edit (tool description, MCP endpoint/headers, plugin tool names) · d remove",
           "LIBRARIES (6): a new · e edit · m manage blocks · t attach whole library to agent · x detach · d delete",
-          "INSTALL (7): a or Enter → paste a URL. Auto-detected: SKILL.md, catalog index.json, tool manifest, MCP endpoint, plugin page, agent bundle.",
+          "INSTALL (7): a or Enter → paste a URL. Auto-detected: SKILL.md, catalog index.json, tool manifest, MCP endpoint, plugin page, agent bundle, npx skills add command.",
           "IMPORT (8): a or Enter → paste a share code (ocorch:v1:…), bundle URL or file path.",
           "EXISTING (9): scans old/pre-existing OpenCode agents (config + markdown, with system prompts and attached tools/skills/MCP), skills, MCP servers, plugins and tool settings. Claude Code plugins/skills and other-agent compatibility folders are ignored. r rescan · w cleanup wizard · d or Enter → Delete from system (removes files, config entries and Orchestrator state; .bak backups are written).",
           "",

@@ -1,0 +1,9 @@
+{
+  "name": "orchestrator",
+  "version": "0.1.0",
+  "description": "Create agents, install skills, tools, MCP servers and plugins from URLs, group them in libraries, clean up existing setup and share agents with Claude Code and OpenCode.",
+  "author": { "name": "Marex" },
+  "homepage": "https://github.com/marexxxxxxx/opencode-orchestrator#readme",
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}

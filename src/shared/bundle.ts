@@ -25,6 +25,8 @@ export interface Bundle {
   agent: AgentDef
   libraries: Library[]
   resources: BundleResource[]
+  /** Claude Code plugins the agent used ("name@marketplace"). Informational; OpenCode ignores them. */
+  claudePlugins?: string[]
 }
 
 const SHARE_PREFIX = "ocorch:v1:"
@@ -174,6 +176,9 @@ export function validateBundle(raw: unknown): Bundle {
     agent,
     libraries,
     resources,
+    ...(Array.isArray(record.claudePlugins)
+      ? { claudePlugins: record.claudePlugins.filter((value): value is string => typeof value === "string") }
+      : {}),
   }
 }
 

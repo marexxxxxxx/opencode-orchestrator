@@ -26,6 +26,7 @@ Built for OpenCode's V2 plugin system (server part + TUI part in one package). T
 - [Demo and screenshots](#demo-and-screenshots)
 - [Requirements](#requirements)
 - [Install](#install)
+- [Claude Code](#claude-code)
 - [Using the TUI](#using-the-tui)
 - [First-run cleanup](#first-run-cleanup)
 - [Existing on system](#existing-on-system)
@@ -134,6 +135,31 @@ The package is prepared as an npm package (`package.json` exports `.` and `./tui
 ```
 
 Installed skills under `<config>/skills/` are native OpenCode skills and are intentionally kept. If you installed from npm, also run `opencode plugin remove opencode-orchestrator-tui`. Restart OpenCode afterwards.
+
+## Claude Code
+
+The same Orchestrator for **Claude Code**, as a plugin in [`claude-code/`](claude-code). It keeps its own data, so OpenCode and Claude Code never change each other's setup. Needs Node.js 20+ on `PATH`; developed with Claude Code 2.1.355.
+
+```text
+/plugin install orchestrator --marketplace marexxxxxxx/opencode-orchestrator
+```
+
+From a checkout: `claude --plugin-dir ./claude-code`. Open it with `/orchestrator` (alias `/orch`). Keys are shown on the buttons; `1`–`7` switch tabs, the arrows walk the list, `Esc` returns to the prompt.
+
+| | OpenCode | Claude Code |
+| --- | --- | --- |
+| Agents | Registered in OpenCode | Files in `~/.claude/agents/`, loaded within seconds. Also `claude --agent <id>` |
+| Attached skills | `skill` permission | Preloaded through `skills:`; the agent has no access to other skills |
+| Attached tools and MCP | Permission rules | The agent's `tools:` list |
+| MCP servers | Remote | Remote, through `claude mcp` (user scope). New ones connect in the next session |
+| Plugins | npm or GitHub package | From a plugin marketplace: a GitHub repository or `plugin@marketplace` |
+| Deleting existing items | Deleted, configs backed up | Files and MCP entries move to `~/.claude/orchestrator/trash/` |
+| Not removable | Orchestrator itself | Also built-in, organization and claude.ai plugins and skills |
+| Data | `<config>/orchestrator/` | `~/.claude/orchestrator/` |
+
+**Moving agents between the two:** share codes, bundle files and URLs work in both directions, and **Copy from OpenCode** on the Agents tab takes an agent straight from this machine. Skills, HTTP tools and MCP servers come along; plugins do not. `anthropic/<model>` and `<model>` are translated; a model the other side lacks becomes "inherited". Bundles made in Claude Code leave out MCP header values.
+
+**Limits:** agent files made by Orchestrator are overwritten on the next change, so edit them in the pane. `primary`/`subagent` has no counterpart in Claude Code. HTTP tools are visible to the main session as well as to the agents that have them attached.
 
 ## Using the TUI
 
@@ -250,6 +276,7 @@ Open Orchestrator (tab `7`) or press `a` on any block tab, then paste a URL. Det
 | URL type | Example | What happens |
 | --- | --- | --- |
 | Single skill | `https://example.com/skills/git-release/SKILL.md` | Parses frontmatter, downloads referenced support files (`references/`, `scripts/`, `assets/`, `templates/`), writes the skill to `~/.config/opencode/skills/<skill-id>/`. |
+| `npx skills add` command | `npx skills add https://github.com/mattpocock/skills --skill tdd` | Read, not executed: downloads the skill's whole folder from the public GitHub repository. Without `--skill` you choose from all skills in it. `owner/repo`, `owner/repo@skill`, `/tree/<ref>/<folder>` and several skills work too; `-a`, `-g` and `-y` are ignored. Images and other binary files are left out. |
 | Skill catalog | `https://example.com/skills/index.json` | Reads `{ "skills": [ { "name", "version", "files" } ] }`, lets you install one skill or all of them from `<base>/<name>/<file>`. |
 | Custom HTTP tool | `https://example.com/tools/weather.json` | Validates a manifest and registers the tool in OpenCode's tool registry. |
 | MCP endpoint | `https://mcp.example.com/mcp` | Registers a remote MCP server (`type: "remote"`, URL, optional headers via `e`). |
@@ -360,7 +387,9 @@ The TUI part edits the state file; the server part watches it (400 ms poll) and 
 ```sh
 npm install
 npm run typecheck     # tsc --noEmit
-npm test              # node --test test/*.test.ts (discovery, removal and cleanup progress)
+npm test              # node --test test/*.test.ts (discovery, removal, cleanup progress, Claude Code side)
+npm run build:claude  # after changes in src/claude or src/shared: rebuilds claude-code/dist/cli.mjs (commit it)
+claude plugin test claude-code && claude plugin validate claude-code
 ```
 
 Source layout:
@@ -372,6 +401,9 @@ Source layout:
 - `src/shared/ops.ts` — pure state operations (agents, attach/detach, libraries, cascade cleanup).
 - `src/shared/existing.ts` — JSONC/YAML frontmatter parsing, scanning of pre-existing OpenCode agents/skills/MCP/plugins/tools and their removal from configs and disk.
 - `src/shared/cleanup.ts` — first-run cleanup progress persistence (`<config>/orchestrator/setup.json`).
+- `src/shared/http-tool.ts` — runs custom HTTP tools, for both hosts.
+- `src/claude/` — Claude Code side: agent files, scanner, commands and the view model, bundled into `claude-code/dist/cli.mjs`.
+- `claude-code/` — the Claude Code plugin; `hooks/register.tsx` draws the view and calls the bundled CLI. `.claude-plugin/marketplace.json` lists it.
 - `src/server.ts` — OpenCode server plugin: agent, tool, MCP transforms; state polling; reloads.
 - `src/tui.tsx` — OpenCode TUI plugin (`Plugin.define`, route `orchestrator`, full interface).
 - `test/existing.test.ts` — tests for the Existing scanner/remover (including ignored Claude Code / other-agent paths).

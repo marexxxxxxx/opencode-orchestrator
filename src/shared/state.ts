@@ -124,8 +124,21 @@ export function opencodeConfigDir(): string {
   return path.join(base, "opencode")
 }
 
+/** Where a host other than OpenCode keeps its data. */
+export interface HostPaths {
+  orchestratorDir: string
+  skillsDir: string
+}
+
+let hostPaths: HostPaths | undefined
+
+/** Points state, shares and skills at another host. Never called in OpenCode, whose paths are the default. */
+export function setHostPaths(paths: HostPaths | undefined): void {
+  hostPaths = paths
+}
+
 export function orchestratorDir(): string {
-  return path.join(opencodeConfigDir(), "orchestrator")
+  return hostPaths?.orchestratorDir ?? path.join(opencodeConfigDir(), "orchestrator")
 }
 
 export function statePath(): string {
@@ -133,7 +146,7 @@ export function statePath(): string {
 }
 
 export function skillsDir(): string {
-  return path.join(opencodeConfigDir(), "skills")
+  return hostPaths?.skillsDir ?? path.join(opencodeConfigDir(), "skills")
 }
 
 export function sharesDir(): string {
