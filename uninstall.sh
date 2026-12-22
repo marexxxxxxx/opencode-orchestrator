@@ -6,7 +6,7 @@
 #
 # Installed skills under <config>/skills are native OpenCode skills and are kept.
 # An npm-installed package (opencode plugin add) should be removed with:
-#   opencode plugin remove opencode-orchestrator
+#   opencode plugin remove opencode-orchestrator-tui
 set -euo pipefail
 
 PURGE=0
@@ -52,7 +52,7 @@ def is_ours(entry):
     path = entry_path(entry)
     if path is None:
         return False
-    if path in ("opencode-orchestrator", "./opencode-orchestrator", "plugins/opencode-orchestrator"):
+    if path in ("opencode-orchestrator", "opencode-orchestrator-tui", "./opencode-orchestrator", "plugins/opencode-orchestrator"):
         return True
     normalized = os.path.normpath(os.path.expanduser(path)).rstrip("/")
     candidates = {os.path.normpath(script_dir).rstrip("/"), os.path.normpath(copy_dir).rstrip("/")}
@@ -117,4 +117,4 @@ echo
 echo "Uninstalled from the config. Restart OpenCode to unload the plugin:"
 echo "  opencode service restart   # then restart the OpenCode TUI"
 echo "If the package was installed with 'opencode plugin add', also run:"
-echo "  opencode plugin remove opencode-orchestrator"
+echo "  opencode plugin remove opencode-orchestrator-tui"

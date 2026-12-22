@@ -1467,12 +1467,16 @@ function pluginDisplayName(spec: string, resolvedPath?: string): string {
   return spec
 }
 
+const SELF_PACKAGE_NAMES = new Set(["opencode-orchestrator", "opencode-orchestrator-tui"])
+
 function isSelfPlugin(spec: string, resolvedPath?: string): boolean {
-  if (spec === "opencode-orchestrator") return true
-  if (resolvedPath && path.basename(resolvedPath) === "opencode-orchestrator") {
+  const normalized = spec.trim().replace(/^npm:/, "")
+  const bare = normalized.startsWith("@") ? normalized : normalized.split("@")[0]
+  if (SELF_PACKAGE_NAMES.has(bare)) return true
+  if (resolvedPath && SELF_PACKAGE_NAMES.has(path.basename(resolvedPath))) {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(resolvedPath, "package.json"), "utf8")) as { name?: unknown }
-      if (pkg.name === "opencode-orchestrator") return true
+      if (typeof pkg.name === "string" && SELF_PACKAGE_NAMES.has(pkg.name)) return true
     } catch {
       // ignore
     }

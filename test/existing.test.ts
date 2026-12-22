@@ -146,7 +146,7 @@ before(() => {
     "legacy-mcp": { "type": "local", "command": ["npx", "-y", "legacy"], "enabled": true },
   },
   "tools": { "github*": true, "old_tool": false },
-  "plugins": ["opencode-foo", { "package": "./plugins/local-plugin" }],
+  "plugins": ["opencode-orchestrator-tui", "opencode-foo", { "package": "./plugins/local-plugin" }],
   "plugin": [["@vectorize-io/opencode-hindsight", { "autoRecall": true }]],
   "skills": ["./team-skills", "~/.claude/skills", "https://example.com/skills/"],
 }
@@ -417,6 +417,8 @@ test("scan discovers skills, MCP servers, plugins and tools from all sources", (
   for (const name of ["opencode-foo", "local-plugin", "@vectorize-io/opencode-hindsight", "herdr-opencode", "herdr-tui", "herdr-like"]) {
     assert.ok(pluginNames.includes(name), `missing plugin ${name} (got ${pluginNames.join(", ")})`)
   }
+  const selfPlugin = plugins.find((plugin) => plugin.name === "opencode-orchestrator-tui")!
+  assert.equal(selfPlugin.isSelf, true)
   const foo = plugins.find((plugin) => plugin.name === "opencode-foo")!
   assert.equal(foo.managed, true)
   assert.equal(foo.scope, "global")
