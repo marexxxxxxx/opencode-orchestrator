@@ -20,6 +20,10 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: Check the bundled Claude Code CLI is current
+        run: |
+          npm run build:claude
+          git diff --exit-code claude-code/dist
       - name: Check install scripts
         run: |
           bash -n install.sh

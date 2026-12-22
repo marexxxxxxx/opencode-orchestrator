@@ -1,0 +1,12 @@
+{
+  "name": "opencode-orchestrator",
+  "description": "Orchestrator for Claude Code. The OpenCode version lives in the same repository.",
+  "owner": { "name": "Marex" },
+  "plugins": [
+    {
+      "name": "orchestrator",
+      "source": "./claude-code",
+      "description": "Agent orchestrator for Claude Code: agents, skills, tools, MCP servers, plugins, libraries, cleanup and sharing."
+    }
+  ]
+}
