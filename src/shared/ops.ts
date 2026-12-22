@@ -1,3 +1,4 @@
+import { isLinked } from "./links.ts"
 import { removeSkillDirectory } from "./install.ts"
 import {
   nowIso,
@@ -235,7 +236,7 @@ export function removeResource(state: State, resourceId: string): RemoveResource
   if (resource.kind === "skill" && resource.skillId) {
     // Only delete the native skill folder when no other managed resource points at it.
     const shared = Object.values(state.resources).some(
-      (other) => other.id !== resourceId && other.kind === "skill" && other.skillId === resource.skillId,
+      (other) => other.id !== resourceId && other.kind === "skill" && !isLinked(other) && other.skillId === resource.skillId,
     )
     if (!shared) {
       try {

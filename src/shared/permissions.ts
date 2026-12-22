@@ -1,4 +1,5 @@
 import type { AgentDef, PermissionRule, Resource, State } from "./state.ts"
+import { skillName } from "./links.ts"
 import { normalizeMcpToolPart, toolPermissionAction } from "./state.ts"
 
 /**
@@ -43,8 +44,9 @@ export function buildPermissions(agent: AgentDef, state: State): PermissionRule[
     permissions.push({ action, resource: "*", effect: "allow" })
   }
   for (const resource of resolveAgentResources(agent, state)) {
-    if (resource.kind === "skill" && resource.skillId) {
-      permissions.push({ action: "skill", resource: resource.skillId, effect: "allow" })
+    const skill = skillName(resource)
+    if (skill) {
+      permissions.push({ action: "skill", resource: skill, effect: "allow" })
     } else if (resource.kind === "mcp" && resource.name) {
       permissions.push({
         action: `${normalizeMcpToolPart(resource.name)}_*`,
@@ -57,7 +59,7 @@ export function buildPermissions(agent: AgentDef, state: State): PermissionRule[
         resource: "*",
         effect: "allow",
       })
-    } else if (resource.kind === "plugin") {
+    } else if (resource.kind === "plugin" || resource.kind === "tool") {
       for (const toolName of resource.toolNames ?? []) {
         if (!toolName.trim()) continue
         permissions.push({ action: toolName.trim(), resource: "*", effect: "allow" })

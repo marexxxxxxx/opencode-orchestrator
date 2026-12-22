@@ -151,6 +151,38 @@ function normalizeMcpToolPart(input2) {
   return input2.replace(/[^A-Za-z0-9_-]/g, "_");
 }
 
+// src/shared/links.ts
+var MARK = "linked//";
+function linkId(kind, name) {
+  return `${kind}:${MARK}${name}`;
+}
+function isLinked(resource) {
+  return resource.id.startsWith(`${resource.kind}:${MARK}`);
+}
+function linkResource(target) {
+  const now = nowIso();
+  return {
+    id: linkId(target.kind, target.name),
+    kind: target.kind,
+    name: target.name,
+    description: target.description,
+    installedAt: now,
+    updatedAt: now,
+    ...target.kind === "plugin" ? { spec: target.name } : {},
+    ...target.toolNames ? { toolNames: target.toolNames } : {}
+  };
+}
+function ensureLink(state, link) {
+  return state.resources[link.id] ??= link;
+}
+function skillName(resource) {
+  if (resource.kind !== "skill") return void 0;
+  return isLinked(resource) ? resource.name : resource.skillId;
+}
+function withoutLinks(state) {
+  return { ...state, resources: Object.fromEntries(Object.entries(state.resources).filter(([, resource]) => !isLinked(resource))) };
+}
+
 // src/shared/permissions.ts
 function resolveAgentResources(agent, state) {
   const ids = new Set(agent.attached);
@@ -968,7 +1000,7 @@ function buildBundle(state, agentId) {
   if (!agent) throw new InstallError(`Unknown agent: ${agentId}`);
   const libraries = agent.libraries.map((id) => state.libraries[id]).filter((library) => Boolean(library)).map((library) => ({ ...library, resourceIds: [...library.resourceIds] }));
   const resourceMap = /* @__PURE__ */ new Map();
-  for (const resource of resolveAgentResources(agent, state)) resourceMap.set(resource.id, resource);
+  for (const resource of resolveAgentResources(agent, state)) if (!isLinked(resource)) resourceMap.set(resource.id, resource);
   const resources = [];
   for (const resource of resourceMap.values()) {
     const copy = JSON.parse(JSON.stringify(resource));
@@ -991,6 +1023,10 @@ function buildBundle(state, agentId) {
     libraries,
     resources
   };
+}
+function linkedNames(state, agentId) {
+  const agent = state.agents[agentId];
+  return agent ? resolveAgentResources(agent, state).filter(isLinked).map((resource) => resource.name) : [];
 }
 function validateBundle(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new InstallError("Bundle must be a JSON object.");
@@ -1018,6 +1054,7 @@ function validateBundle(raw) {
     if (typeof res.id !== "string" || !res.id.startsWith(`${kind}:`)) {
       throw new InstallError(`Bundle resource has an invalid id for kind ${kind}.`);
     }
+    if (isLinked({ id: res.id, kind })) continue;
     const resource = {
       ...res,
       installedAt: typeof res.installedAt === "string" ? res.installedAt : nowIso(),
@@ -1555,7 +1592,7 @@ function removeResource(state, resourceId) {
   }
   if (resource.kind === "skill" && resource.skillId) {
     const shared = Object.values(state.resources).some(
-      (other) => other.id !== resourceId && other.kind === "skill" && other.skillId === resource.skillId
+      (other) => other.id !== resourceId && other.kind === "skill" && !isLinked(other) && other.skillId === resource.skillId
     );
     if (!shared) {
       try {
@@ -1744,13 +1781,14 @@ function agentTools(agent, state) {
   const extra = [];
   const skills = [];
   for (const resource of resolveAgentResources(agent, state)) {
-    if (resource.kind === "skill" && resource.skillId) skills.push(resource.skillId);
+    const skill = skillName(resource);
+    if (skill) skills.push(skill);
     else if (resource.kind === "mcp") extra.push(`mcp__${normalizeMcpToolPart(resource.name)}__*`);
     else if (resource.kind === "tool" && resource.manifest) extra.push(`mcp__${PLUGIN_NAME}__${resource.manifest.name}`);
-    else if (resource.kind === "plugin") extra.push(...resource.toolNames ?? []);
+    else if (resource.kind === "plugin" || resource.kind === "tool") extra.push(...resource.toolNames ?? []);
   }
   if (extra.length) extra.unshift("ToolSearch");
-  return { tools: Array.from(/* @__PURE__ */ new Set([...BASE_TOOLS, ...extra])), skills };
+  return { tools: Array.from(/* @__PURE__ */ new Set([...BASE_TOOLS, ...extra])), skills: Array.from(new Set(skills)) };
 }
 function renderAgent(agent, state) {
   const { tools, skills } = agentTools(agent, state);
@@ -2102,12 +2140,12 @@ function text(value) {
   if (isRecord(value)) return Object.keys(value).join(", ");
   return value === void 0 || value === null ? "" : String(value);
 }
-function scanMarkdown(kind, root, scope) {
+function scanMarkdown(kind, root, scope, delivery) {
   return markdownFiles(root).map((rel) => {
     const file = path8.join(root, rel);
     const raw = readText(file) ?? "";
     const { data, body } = parseFrontmatter2(raw);
-    const name = kind === "agent" && text(data.name) || rel.replace(/\.md$/, "").split(path8.sep).join(":");
+    const name = (delivery?.prefix ?? "") + (kind === "agent" && text(data.name) || rel.replace(/\.md$/, "").split(path8.sep).join(":"));
     const detail = [`${prettyPath(file)} (${scope})`];
     if (data.description) detail.push(text(data.description));
     if (kind === "agent") {
@@ -2123,33 +2161,55 @@ function scanMarkdown(kind, root, scope) {
     const prompt = body.trim();
     detail.push("", kind === "agent" ? "System prompt:" : "Prompt:", prompt.slice(0, MAX_PROMPT) || "(empty)");
     if (prompt.length > MAX_PROMPT) detail.push(`\u2026 ${prompt.length - MAX_PROMPT} more characters in the file`);
-    return { key: `${kind}:${file}`, kind, name, scope, detail, target: file, isManaged: kind === "agent" && isManaged(raw) };
+    const link = kind === "command" ? { kind: "skill", name, description: text(data.description) || void 0 } : void 0;
+    return { key: `${kind}:${file}`, link, kind, name, scope, detail, target: file, isManaged: !delivery && kind === "agent" && isManaged(raw), protectedBy: delivery?.protectedBy };
   });
 }
-function scanSkills(root, scope, state) {
+function scanSkills(root, scope, state, delivery) {
   const managed = new Set(Object.values(state.resources).map((resource) => resource.skillId));
   return listDir(root).flatMap((entry) => {
     if (entry.name.startsWith(".") || entry.name === "synced") return [];
     const dir = path8.join(root, entry.name);
     if (!isFile(path8.join(dir, "SKILL.md"))) return [];
     const { data } = parseFrontmatter2(readText(path8.join(dir, "SKILL.md")) ?? "");
+    const name = (delivery?.prefix ?? "") + entry.name;
+    const isUserOnly = data["disable-model-invocation"] === true || data["disable-model-invocation"] === "true";
     const isPlugin = isFile(path8.join(dir, ".claude-plugin", "plugin.json"));
     return [
       {
         key: `skill:${dir}`,
         kind: "skill",
-        name: entry.name,
+        name,
+        link: isUserOnly ? void 0 : { kind: "skill", name: scope === "synced" ? `anthropic-skills:${name}` : name, description: text(data.description) || void 0 },
         scope,
         target: dir,
+        protectedBy: delivery?.protectedBy,
         isManaged: scope === "user" && managed.has(entry.name),
         detail: [
-          `${prettyPath(dir)} (${scope})${entry.isSymbolicLink() ? " \xB7 symlink, only the link is removed" : ""}`,
+          `${prettyPath(dir)} (${scope})${entry.isSymbolicLink() && !delivery ? " \xB7 symlink, only the link is removed" : ""}`,
+          ...isUserOnly ? ["Only you can start it (disable-model-invocation), so it cannot be attached to agents."] : [],
           ...isPlugin ? ["Also loads as a plugin."] : [],
           ...data.description ? ["", text(data.description)] : []
         ]
       }
     ];
   });
+}
+function syncedSkills(state) {
+  const root = path8.join(claudeDir(), "skills", "synced");
+  const delivery = { prefix: "", protectedBy: "Delivered by claude.ai or your organization, not removable here." };
+  return listDir(root).flatMap((entry) => entry.name.startsWith(".") ? [] : scanSkills(path8.join(root, entry.name), "synced", state, delivery));
+}
+function pluginContents(plugin, state) {
+  const root = text(plugin.installPath);
+  if (!root || plugin.enabled === false) return [];
+  const name = text(plugin.id).split("@")[0];
+  const delivery = { prefix: `${name}:`, protectedBy: `Comes with the plugin ${text(plugin.id)}.` };
+  return [
+    ...scanMarkdown("agent", path8.join(root, "agents"), "plugin", delivery),
+    ...scanSkills(path8.join(root, "skills"), "plugin", state, delivery),
+    ...scanMarkdown("command", path8.join(root, "commands"), "plugin", delivery)
+  ];
 }
 function describeServer(server) {
   const lines = [];
@@ -2191,6 +2251,7 @@ function scanMcp(cwd, state) {
       key: `mcp:${source.scope}:${source.cwd ?? ""}:${name}`,
       kind: "mcp",
       name,
+      link: { kind: "mcp", name, description: `MCP server (${source.scope})` },
       scope: source.scope,
       cwd: source.cwd,
       isManaged: source.scope === "user" && Boolean(state.resources[`mcp:${name}`]),
@@ -2201,7 +2262,9 @@ function scanMcp(cwd, state) {
 function scanPlugins(cwd, state) {
   const parsed = JSON.parse(runClaude(["plugin", "list", "--json"], { cwd }));
   if (!Array.isArray(parsed)) return [];
-  return parsed.filter(isRecord).map((plugin) => {
+  const plugins = parsed.filter(isRecord);
+  const contents = plugins.flatMap((plugin) => pluginContents(plugin, state));
+  const items = plugins.map((plugin) => {
     const id = text(plugin.id);
     const scope = text(plugin.scope) || "user";
     let protectedBy;
@@ -2224,13 +2287,16 @@ function scanPlugins(cwd, state) {
       ]
     };
   });
+  return [...items, ...new Map(contents.map((item) => [item.key, item])).values()];
 }
-function scanClaude(state, cwd) {
+function scanClaude(fullState, cwd) {
+  const state = withoutLinks(fullState);
   const warnings = [];
   const user = claudeDir();
   const items = [
     ...scanMarkdown("agent", path8.join(user, "agents"), "user"),
     ...scanSkills(path8.join(user, "skills"), "user", state),
+    ...syncedSkills(state),
     ...scanMarkdown("command", path8.join(user, "commands"), "user")
   ];
   for (const dir of projectDirs(cwd)) {
@@ -2323,7 +2389,54 @@ var importForm = {
   cmd: "import.preview",
   fields: [{ key: "source", label: "Source" }]
 };
-function agentRow(agent, state) {
+function linkCandidates(items, tools, state) {
+  const targets = items.flatMap((item) => item.link && !item.isManaged ? [item.link] : []);
+  const servers = new Set([...targets, ...Object.values(state.resources)].filter((one) => one.kind === "mcp").map((one) => normalizeMcpToolPart(one.name)));
+  for (const tool of tools) {
+    const server = tool.name.match(/^mcp__(.+?)__/)?.[1];
+    if (server === PLUGIN_NAME) continue;
+    if (server && !tool.isPlugin) {
+      if (servers.has(server)) continue;
+      servers.add(server);
+      targets.push({ kind: "mcp", name: server, description: "MCP server connected in the session" });
+    } else if (!BASE_NAMES.has(tool.name)) {
+      targets.push({ kind: "tool", name: tool.name, description: tool.description.split("\n")[0].slice(0, 200), toolNames: [tool.name] });
+    }
+  }
+  const links = new Map(targets.map((target) => [linkId(target.kind, target.name), target]));
+  return [...links].filter(([id]) => !state.resources[id]).map(([, target]) => linkResource(target)).sort((x, y) => LINK_ORDER.indexOf(x.kind) - LINK_ORDER.indexOf(y.kind) || byName(x, y));
+}
+var LINK_ORDER = ["skill", "mcp", "tool", "plugin"];
+var BASE_NAMES = new Set(BASE_TOOLS);
+function linkActions(link, state) {
+  const agents = Object.values(state.agents).sort(byName);
+  const libraries = Object.values(state.libraries).sort(byName);
+  return [
+    {
+      key: "attach",
+      label: "Attach",
+      hotkey: "t",
+      dialog: {
+        kind: "menu",
+        title: `Attach ${link.name} to`,
+        lines: agents.length ? [] : ["No agents yet. Create one on the Agents tab."],
+        actions: agents.map((agent) => ({ key: agent.id, label: agent.name, cmd: "agent.attach", args: { agent: agent.id, block: link.id } }))
+      }
+    },
+    {
+      key: "library",
+      label: "Add to library",
+      hotkey: "l",
+      dialog: {
+        kind: "menu",
+        title: `Add ${link.name} to`,
+        lines: libraries.length ? [] : ["No libraries yet. Create one on the Libraries tab."],
+        actions: libraries.map((library) => ({ key: library.id, label: library.name, cmd: "library.toggle", args: { library: library.id, block: link.id } }))
+      }
+    }
+  ];
+}
+function agentRow(agent, state, candidates) {
   const attached = agent.attached.map((id) => state.resources[id]).filter((r) => Boolean(r));
   const libraries = agent.libraries.map((id) => state.libraries[id]).filter((l) => Boolean(l));
   const blocks = Object.values(state.resources).filter((r) => !agent.attached.includes(r.id)).sort(byName);
@@ -2385,10 +2498,10 @@ function agentRow(agent, state) {
         dialog: {
           kind: "menu",
           title: `Attach to ${agent.name}`,
-          lines: blocks.length || freeLibraries.length ? [] : ["Nothing left to attach. Install a building block first."],
+          lines: blocks.length || freeLibraries.length || candidates.length ? [] : ["Nothing left to attach. Install a building block first."],
           actions: [
             ...freeLibraries.map((l) => ({ key: `library:${l.id}`, label: `${l.name} (Library, ${l.resourceIds.length} blocks)`, cmd: "agent.attach", args: { agent: agent.id, library: l.id } })),
-            ...blocks.map((r) => ({ key: r.id, label: `${r.name} (${KIND[r.kind]})`, cmd: "agent.attach", args: { agent: agent.id, block: r.id } }))
+            ...[...blocks, ...candidates].map((r) => ({ key: r.id, label: `${r.name} (${KIND[r.kind]})`, cmd: "agent.attach", args: { agent: agent.id, block: r.id } }))
           ]
         }
       },
@@ -2418,6 +2531,7 @@ function agentRow(agent, state) {
   };
 }
 function editBlock(resource) {
+  if (isLinked(resource)) return void 0;
   const form = (fields, lines) => ({
     key: "edit",
     label: "Edit",
@@ -2448,20 +2562,23 @@ function blockRow(resource, state) {
   const edit = editBlock(resource);
   const agents = Object.values(state.agents).filter((agent) => !agent.attached.includes(resource.id)).sort(byName);
   const libraries = Object.values(state.libraries).filter((l) => !l.resourceIds.includes(resource.id)).sort(byName);
+  const isLink = isLinked(resource);
   const removal = [`Agents using it: ${names(users)}`];
-  if (resource.kind === "skill") removal.push(`Deletes the folder skills/${resource.skillId}.`);
-  if (resource.kind === "mcp") removal.push(`Runs: claude mcp remove ${resource.name} --scope user`);
+  if (isLink) removal.push("They lose access to it. It stays on this system, nothing is deleted or uninstalled.");
+  else if (resource.kind === "skill") removal.push(`Deletes the folder skills/${resource.skillId}.`);
+  if (!isLink && resource.kind === "mcp") removal.push(`Runs: claude mcp remove ${resource.name} --scope user`);
   if (resource.kind === "plugin") removal.push(`Runs: claude plugin uninstall ${resource.name} --scope user`);
   return {
     key: resource.id,
     title: resource.name,
-    tag: resource.version,
+    tag: isLink ? "linked" : resource.version,
     detail: [
       ...resource.description ? [resource.description, ""] : [],
       ...resource.url ? [`URL: ${resource.url.replace(/[?#].*$/, "")}`] : [],
       ...resource.headers ? [`Headers: ${Object.keys(resource.headers).join(", ")} (values hidden)`] : [],
       ...resource.manifest ? [`Request: ${resource.manifest.request.method ?? "GET"} ${resource.manifest.request.url.replace(/[?#].*$/, "")}`] : [],
       ...resource.toolNames ? [`Tools for agents: ${resource.toolNames.join(", ") || "none set"}`] : [],
+      ...isLink ? ["Linked: attached from what was already on this system."] : [],
       ...resource.originUrl ? [`Source: ${resource.originUrl.replace(/[?#].*$/, "")}`] : [],
       `Used by: ${names(users)}`
     ],
@@ -2488,9 +2605,15 @@ function blockRow(resource, state) {
           actions: libraries.map((l) => ({ key: l.id, label: l.name, cmd: "library.toggle", args: { library: l.id, block: resource.id } }))
         }
       },
-      { key: "update", label: "Update", hotkey: "u", cmd: "block.update", args: { block: resource.id } },
+      ...isLink ? [] : [{ key: "update", label: "Update", hotkey: "u", cmd: "block.update", args: { block: resource.id } }],
       ...edit ? [edit] : [],
-      { key: "remove", label: "Remove", hotkey: "d", isDanger: true, dialog: confirm(`Remove ${resource.name}?`, removal, "Remove", "block.remove", { block: resource.id }) }
+      {
+        key: "remove",
+        label: isLink ? "Unlink" : "Remove",
+        hotkey: "d",
+        isDanger: true,
+        dialog: confirm(`${isLink ? "Unlink" : "Remove"} ${resource.name}?`, removal, isLink ? "Unlink" : "Remove", "block.remove", { block: resource.id })
+      }
     ]
   };
 }
@@ -2573,6 +2696,44 @@ function existingRow(item) {
     ]
   };
 }
+function foreignRow(item, state) {
+  const row = existingRow(item);
+  return { ...row, actions: [...item.link ? linkActions(linkResource(item.link), state) : [], ...row.actions], tag: item.kind === "command" ? `command \xB7 ${item.scope}` : item.scope, detail: [...row.detail, ...item.protectedBy ? [] : ["", NOT_MANAGED]] };
+}
+var NOT_MANAGED = "Not installed through Orchestrator.";
+function sessionRows(tools, items, state) {
+  const servers = /* @__PURE__ */ new Map();
+  const single = [];
+  for (const tool of tools) {
+    const [, server, name] = tool.name.match(/^mcp__(.+?)__(.+)$/) ?? [];
+    if (server === PLUGIN_NAME) continue;
+    if (server && !tool.isPlugin) servers.set(server, [...servers.get(server) ?? [], name]);
+    else single.push({
+      key: `session:${tool.name}`,
+      title: tool.name,
+      tag: tool.isPlugin ? "plugin" : "built-in",
+      detail: [tool.description, "", tool.isPlugin ? "Added by a plugin." : "Part of Claude Code.", ...BASE_NAMES.has(tool.name) ? ["Every agent made here has it."] : []],
+      actions: BASE_NAMES.has(tool.name) ? [] : linkActions(linkResource({ kind: "tool", name: tool.name }), state)
+    });
+  }
+  const toolsOf = (name) => {
+    const found = servers.get(normalizeMcpToolPart(name));
+    return found ? ["", `${found.length} ${found.length === 1 ? "tool" : "tools"} in this session: ${found.join(", ")}`] : [];
+  };
+  const configured = new Set([...items, ...Object.values(state.resources)].filter((item) => item.kind === "mcp").map((item) => normalizeMcpToolPart(item.name)));
+  const rest = [...servers.keys()].filter((name) => !configured.has(name)).sort();
+  return {
+    toolsOf,
+    tools: single.sort((a, b) => a.title.localeCompare(b.title)),
+    servers: rest.map((name) => ({
+      key: `session:mcp:${name}`,
+      title: name.replace(/^claude_ai_/, "").replace(/_/g, " "),
+      tag: name.startsWith("claude_ai_") ? "claude.ai" : name.startsWith("plugin_") ? "plugin" : "session",
+      detail: ["Connected in this session, not set up in a configuration file on this machine.", ...toolsOf(name)],
+      actions: linkActions(linkResource({ kind: "mcp", name }), state)
+    }))
+  };
+}
 function cleanupDialog(left, kept, deleted) {
   const item = left[0];
   return {
@@ -2599,10 +2760,14 @@ function cleanupDialog(left, kept, deleted) {
     ]
   };
 }
-function buildView(state, items, isCleanupDone) {
+function buildView(state, items, isCleanupDone, sessionTools2 = []) {
   const install = { key: "install", label: "Install from URL", hotkey: "a", dialog: installForm };
   const blocks = (kind) => Object.values(state.resources).filter((r) => r.kind === kind).sort(byName).map((r) => blockRow(r, state));
-  const blockTab = (id, title, kind, hint) => ({ id, title, hint, rows: blocks(kind), actions: [install] });
+  const foreign = (...kinds) => items.filter((item) => kinds.includes(item.kind) && !item.isManaged && !(item.link && state.resources[linkId(item.link.kind, item.link.name)])).sort(byName).map((item) => foreignRow(item, state));
+  const candidates = linkCandidates(items, sessionTools2, state);
+  const session = sessionRows(sessionTools2, items, state);
+  const withTools = (row) => ({ ...row, detail: [...row.detail, ...session.toolsOf(row.title)] });
+  const blockTab = (id, title, hint, rows) => ({ id, title, hint, rows, actions: [install] });
   return {
     isCleanupDone,
     tabs: [
@@ -2610,17 +2775,17 @@ function buildView(state, items, isCleanupDone) {
         id: "agents",
         title: "Agents",
         hint: "No agents yet.",
-        rows: Object.values(state.agents).sort(byName).map((agent) => agentRow(agent, state)),
+        rows: [...Object.values(state.agents).sort(byName).map((agent) => agentRow(agent, state, candidates)), ...foreign("agent")],
         actions: [
           { key: "new", label: "New agent", hotkey: "a", dialog: newAgentForm },
           { key: "import", label: "Import", hotkey: "i", dialog: importForm },
           { key: "from-opencode", label: "Copy from OpenCode", hotkey: "o", cmd: "opencode.list" }
         ]
       },
-      blockTab("skills", "Skills", "skill", "No skills installed through Orchestrator yet."),
-      blockTab("tools", "Tools", "tool", "No HTTP tools installed yet."),
-      blockTab("mcp", "MCP", "mcp", "No MCP servers installed through Orchestrator yet."),
-      blockTab("plugins", "Plugins", "plugin", "No plugins installed through Orchestrator yet."),
+      blockTab("skills", "Skills", "No skills on this system yet.", [...blocks("skill"), ...foreign("skill", "command")]),
+      blockTab("tools", "Tools", "No tools yet.", [...blocks("tool"), ...session.tools.filter((row) => !state.resources[linkId("tool", row.title)])]),
+      blockTab("mcp", "MCP", "No MCP servers yet.", [...[...blocks("mcp"), ...foreign("mcp")].map(withTools), ...session.servers]),
+      blockTab("plugins", "Plugins", "No plugins yet.", [...blocks("plugin"), ...foreign("plugin")]),
       {
         id: "libraries",
         title: "Libraries",
@@ -2817,6 +2982,7 @@ function recordPlugin(state, id, url) {
 }
 function share(state, agentId) {
   const bundle = buildBundle(state, agentId);
+  const linked = linkedNames(state, agentId);
   const plugins = bundle.resources.filter((resource) => resource.kind === "plugin");
   const withHeaders = bundle.resources.filter((resource) => resource.kind === "mcp" && resource.headers);
   const toolsWithHeaders = bundle.resources.filter((resource) => resource.manifest?.request.headers);
@@ -2837,6 +3003,7 @@ function share(state, agentId) {
         `Code: ${codeFile}`,
         ...withHeaders.length ? [`Left out: header values of ${withHeaders.map((resource) => resource.name).join(", ")}. The recipient sets their own.`] : [],
         ...toolsWithHeaders.length ? [`Check before sharing: ${toolsWithHeaders.map((resource) => resource.name).join(", ")} send headers, which are part of the bundle.`] : [],
+        ...linked.length ? [`Not included, because it was not installed through Orchestrator: ${linked.join(", ")}.`] : [],
         ...plugins.length ? [`Named but not included: plugins ${plugins.map((resource) => resource.name).join(", ")}.`] : []
       ],
       actions: []
@@ -2911,6 +3078,11 @@ function openItems(items, kept) {
 }
 function removeExisting(state, item, cwd) {
   removeItem(item, cwd);
+  const link = item.link && linkId(item.link.kind, item.link.name);
+  if (link && state.resources[link] && !scanClaude(state, cwd).items.some((one) => one.link?.kind === item.link?.kind && one.link?.name === item.link?.name)) {
+    removeResource(state, link);
+    commit(state);
+  }
   if (!item.isManaged) return;
   if (item.kind === "agent") deleteAgent(state, path9.basename(item.target ?? "", ".md"));
   else removeResource(state, `${item.kind}:${item.name}`);
@@ -2945,9 +3117,20 @@ function cleanup(command, state, args, cwd) {
   if (!left.length) return { ok: true, message: `Cleanup finished: ${progress.kept.length} kept, ${progress.deleted.length} deleted.` };
   return { ok: true, dialog: cleanupDialog(left, progress.kept.length, progress.deleted.length) };
 }
+var NOT_OWNED = "This was not installed through Orchestrator, so it is not changed here.";
+function linkIfNeeded(state, id, args, cwd) {
+  if (!id || state.resources[id]) return;
+  const link = linkCandidates(scanClaude(state, cwd).items, sessionTools(args), state).find((one) => one.id === id);
+  if (!link) throw new HostError("This item is gone. Open the tab again.");
+  ensureLink(state, link);
+}
+function sessionTools(args) {
+  return JSON.parse(str(args, "sessionTools") || "[]");
+}
 async function updateBlock(state, id) {
   const resource = state.resources[id];
   if (!resource) throw new HostError("Unknown building block.");
+  if (isLinked(resource)) throw new HostError(NOT_OWNED);
   if (resource.kind === "plugin") {
     runClaude(["plugin", "update", "--", resource.name]);
     return `Updated ${resource.name}. Run /reload-plugins to load it.`;
@@ -2961,6 +3144,7 @@ function editBlock2(state, args) {
   const id = str(args, "block");
   const resource = state.resources[id];
   if (!resource) throw new HostError("Unknown building block.");
+  if (isLinked(resource)) throw new HostError(NOT_OWNED);
   if (resource.kind === "tool") setToolDescription(state, id, str(args, "description"));
   if (resource.kind === "plugin") {
     const toolNames = str(args, "toolNames").split(/[\s,]+/).filter(Boolean);
@@ -2981,6 +3165,11 @@ function editBlock2(state, args) {
 function removeBlock(state, id) {
   const resource = state.resources[id];
   if (!resource) throw new HostError("Unknown building block.");
+  if (isLinked(resource)) {
+    removeResource(state, id);
+    commit(state);
+    return `Unlinked ${resource.name}. It stays on this system.`;
+  }
   if (resource.kind === "mcp" && userMcpServer(resource.name) !== void 0) {
     runClaude(["mcp", "remove", "--scope", "user", "--", resource.name]);
   }
@@ -3023,6 +3212,7 @@ async function perform(command, state, args, cwd) {
     case "agent.detach": {
       const isAttach = command === "agent.attach";
       const agent = str(args, "agent");
+      if (isAttach) linkIfNeeded(state, str(args, "block"), args, cwd);
       if (args.library) (isAttach ? attachLibraryToAgent : detachLibraryFromAgent)(state, agent, str(args, "library"));
       else (isAttach ? attachToAgent : detachFromAgent)(state, agent, str(args, "block"));
       commit(state);
@@ -3044,6 +3234,7 @@ async function perform(command, state, args, cwd) {
       return said("Library deleted.");
     case "library.toggle": {
       const [library, block] = [str(args, "library"), str(args, "block")];
+      linkIfNeeded(state, block, args, cwd);
       if (!addResourceToLibrary(state, library, block)) removeResourceFromLibrary(state, library, block);
       commit(state);
       return args.stay === true ? { ok: true, dialog: libraryBlocksDialog(state, state.libraries[library]) } : said("Library saved.");
@@ -3106,7 +3297,7 @@ async function run(command, args, cwd) {
     return {
       ...done,
       message: [done.message, ...warnings].filter(Boolean).join(" ") || void 0,
-      view: buildView(fresh, items, loadCleanupProgress().completed),
+      view: buildView(fresh, items, loadCleanupProgress().completed, sessionTools(args)),
       tools: tools(fresh)
     };
   } catch (error) {

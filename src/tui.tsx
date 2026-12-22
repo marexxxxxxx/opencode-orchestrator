@@ -18,6 +18,7 @@ import {
   buildBundle,
   copyToClipboard,
   encodeShareCode,
+  linkedNames,
   findImportConflicts,
   parseBundleText,
   saveBundleFile,
@@ -82,6 +83,7 @@ import {
   validateAgentId,
   type AgentPatch,
 } from "./shared/ops.ts"
+import { ensureLink, isLinked, linkId, linkResource, linkTargetOf } from "./shared/links.ts"
 import { resolveAgentResources } from "./shared/permissions.ts"
 import {
   cloneState,
@@ -123,6 +125,9 @@ const KIND_BY_TAB: Partial<Record<Tab, ResourceKind>> = {
   mcp: "mcp",
   plugins: "plugin",
 }
+
+/** Row ids of items found on the system, to keep them apart from resource and agent ids. */
+const EXISTING_ROW = "existing:"
 
 const KIND_LABEL: Record<ResourceKind, string> = {
   skill: "Skill",
@@ -323,7 +328,7 @@ export default Plugin.define({
     const refresh = () => {
       const s = loadState()
       setState(s)
-      if (tab() === "existing") setExisting(scanExisting(s))
+      setExisting(scanExisting(s))
     }
 
     const mutate = (fn: (draft: State) => void) => {
@@ -331,6 +336,7 @@ export default Plugin.define({
       fn(draft)
       saveState(draft)
       setState(draft)
+      setExisting(scanExisting(draft))
     }
 
     const notify = (message: string, variant: "success" | "error" | "info" | "warning" = "success") => {
@@ -429,6 +435,36 @@ export default Plugin.define({
 
     /* ---------------- derived data ---------------- */
 
+    /** What is on the system for a building block or agent tab without being managed by Orchestrator. */
+    const foreignItems = (id: Tab): ExistingItem[] => {
+      const kind = id === "agents" ? "agent" : KIND_BY_TAB[id]
+      return existing()
+        .items.filter((item) => item.kind === kind && !item.managed && !isLinkedItem(item))
+        .sort((a, b) => existingDisplayName(a).localeCompare(existingDisplayName(b)))
+    }
+
+    const isLinkedItem = (item: ExistingItem): boolean => {
+      const target = linkTargetOf(item)
+      return Boolean(target && state().resources[linkId(target.kind, target.name)])
+    }
+
+    /** What is on the system and could be attached, but is not a building block yet. */
+    const linkCandidates = (): Resource[] =>
+      (["skills", "tools", "mcp", "plugins"] as const).flatMap((id) =>
+        foreignItems(id).flatMap((item) => {
+          const target = linkTargetOf(item)
+          return target ? [linkResource(target)] : []
+        }),
+      )
+
+    const foreignRows = (id: Tab): Row[] =>
+      foreignItems(id).map((item) => ({
+        id: `${EXISTING_ROW}${item.key}`,
+        title: truncate(existingDisplayName(item), 22),
+        tag: "existing",
+        sub: truncate(existingSummary(item), 34),
+      }))
+
     const rows = createMemo<Row[]>(() => {
       const s = state()
       const current = tab()
@@ -443,7 +479,7 @@ export default Plugin.define({
       if (current === "agents") {
         return Object.values(s.agents)
           .sort((a, b) => a.name.localeCompare(b.name))
-          .map((agent) => {
+          .map((agent): Row => {
             const resolved = resolveAgentResources(agent, s)
             return {
               id: agent.id,
@@ -457,14 +493,15 @@ export default Plugin.define({
               ),
             }
           })
+          .concat(foreignRows(current))
       }
       const kind = KIND_BY_TAB[current]
       if (kind) {
         return Object.values(s.resources)
           .filter((resource) => resource.kind === kind)
           .sort((a, b) => a.name.localeCompare(b.name))
-          .map((resource) => {
-            let tag = resource.version ? `v${resource.version}` : ""
+          .map((resource): Row => {
+            let tag = isLinked(resource) ? "linked" : resource.version ? `v${resource.version}` : ""
             if (!tag && resource.kind === "mcp") tag = "remote"
             if (!tag && resource.kind === "plugin") tag = "plugin"
             let sub = resource.description ?? ""
@@ -477,6 +514,7 @@ export default Plugin.define({
               sub: sub ? truncate(sub, 34) : undefined,
             }
           })
+          .concat(foreignRows(current))
       }
       if (current === "libraries") {
         return Object.values(s.libraries)
@@ -508,6 +546,13 @@ export default Plugin.define({
       return resource && resource.kind === kind ? resource : undefined
     })
 
+    /** The selected building block, or the link an item found on the system would become. */
+    const attachable = (): Resource | undefined => {
+      const item = tab() === "existing" ? undefined : selectedExisting()
+      const target = item && linkTargetOf(item)
+      return target ? linkResource(target) : selectedResource()
+    }
+
     const selectedLibrary = createMemo<Library | undefined>(() => {
       if (tab() !== "libraries") return undefined
       const row = selectedRow()
@@ -515,9 +560,11 @@ export default Plugin.define({
     })
 
     const selectedExisting = createMemo<ExistingItem | undefined>(() => {
-      if (tab() !== "existing") return undefined
       const row = selectedRow()
-      return row ? existing().items.find((item) => item.key === row.id) : undefined
+      if (!row) return undefined
+      if (tab() === "existing") return existing().items.find((item) => item.key === row.id)
+      if (!row.id.startsWith(EXISTING_ROW)) return undefined
+      return existing().items.find((item) => item.key === row.id.slice(EXISTING_ROW.length))
     })
 
     const listTitle = createMemo(() => {
@@ -563,6 +610,7 @@ export default Plugin.define({
     })
 
     const footerHints = createMemo(() => {
+      if (tab() !== "existing" && selectedExisting()) return "↑↓ select · enter menu · t attach · l library · d delete from system · a new"
       switch (tab()) {
         case "agents":
           return "↑↓ select · enter menu · a new · p prompt · e details · t attach · x detach · s share · d delete"
@@ -588,15 +636,15 @@ export default Plugin.define({
       const s = state()
       switch (id) {
         case "agents":
-          return Object.keys(s.agents).length
+          return Object.keys(s.agents).length + foreignItems(id).length
         case "skills":
-          return Object.values(s.resources).filter((r) => r.kind === "skill").length
+          return Object.values(s.resources).filter((r) => r.kind === "skill").length + foreignItems(id).length
         case "tools":
-          return Object.values(s.resources).filter((r) => r.kind === "tool").length
+          return Object.values(s.resources).filter((r) => r.kind === "tool").length + foreignItems(id).length
         case "mcp":
-          return Object.values(s.resources).filter((r) => r.kind === "mcp").length
+          return Object.values(s.resources).filter((r) => r.kind === "mcp").length + foreignItems(id).length
         case "plugins":
-          return Object.values(s.resources).filter((r) => r.kind === "plugin").length
+          return Object.values(s.resources).filter((r) => r.kind === "plugin").length + foreignItems(id).length
         case "libraries":
           return Object.keys(s.libraries).length
         case "existing":
@@ -822,7 +870,8 @@ export default Plugin.define({
       const s = state()
       const available = resolveAgentResources(agent, s).map((resource) => resource.id)
       const options: Array<{ title: string; value: string; description?: string; category?: string }> = []
-      for (const resource of Object.values(s.resources).sort((a, b) => a.name.localeCompare(b.name))) {
+      const links = linkCandidates()
+      for (const resource of [...Object.values(s.resources), ...links].sort((a, b) => a.name.localeCompare(b.name))) {
         if (available.includes(resource.id)) continue
         options.push({
           title: resource.name,
@@ -842,7 +891,7 @@ export default Plugin.define({
       }
       if (options.length === 0) {
         notify(
-          Object.keys(s.resources).length === 0 && Object.keys(s.libraries).length === 0
+          Object.keys(s.resources).length === 0 && links.length === 0 && Object.keys(s.libraries).length === 0
             ? "Nothing to attach yet. Install a skill, tool, MCP server or plugin first (press 7)."
             : "Everything is already attached to this agent.",
           "info",
@@ -858,6 +907,8 @@ export default Plugin.define({
       try {
         const [prefix, rest] = [choice.slice(0, 1), choice.slice(2)]
         mutate((draft) => {
+          const link = links.find((one) => one.id === rest)
+          if (prefix === "r" && link) ensureLink(draft, link)
           if (prefix === "r") attachToAgent(draft, agent.id, rest)
           else attachLibraryToAgent(draft, agent.id, rest)
         })
@@ -941,6 +992,8 @@ export default Plugin.define({
         const pluginNote = bundle.resources.some((resource) => resource.kind === "plugin")
           ? "\n\nThis agent references plugins. The recipient still needs them installed via opencode plugin add <spec>."
           : ""
+        const linked = linkedNames(state(), agent.id)
+        const linkNote = linked.length ? `\n\nNot included, because it was not installed through Orchestrator: ${linked.join(", ")}.` : ""
         await alert({
           title: `Share agent "${agent.name}"`,
           message: [
@@ -951,7 +1004,7 @@ export default Plugin.define({
             fmt(files.codeFile),
             "",
             "Import it on another OpenCode: Orchestrator → Import (8), then paste the share code, the file path or a URL hosting the bundle JSON.",
-          ].join("\n") + pluginNote,
+          ].join("\n") + pluginNote + linkNote,
         })
         notify(`Share bundle and code saved${copied ? " (code copied to clipboard)" : ""}.`, "success")
       } catch (error) {
@@ -1239,7 +1292,7 @@ export default Plugin.define({
     }
 
     const resourceAttachToAgent = async () => {
-      const resource = selectedResource()
+      const resource = attachable()
       if (!resource) {
         notify("Select a building block first.", "info")
         return
@@ -1269,16 +1322,20 @@ export default Plugin.define({
       }
       try {
         mutate((draft) => {
+          if (isLinked(resource)) ensureLink(draft, resource)
           attachToAgent(draft, agentId, resource.id)
         })
-        notify(`Attached "${resource.name}" to "${agent.name}".`, "success")
+        notify(
+          `Attached "${resource.name}" to "${agent.name}".${resource.kind === "plugin" && !resource.toolNames?.length ? " Press e to name the tools it may use." : ""}`,
+          "success",
+        )
       } catch (error) {
         fail("Could not attach", error)
       }
     }
 
     const resourceAddToLibrary = async () => {
-      const resource = selectedResource()
+      const resource = attachable()
       if (!resource) {
         notify("Select a building block first.", "info")
         return
@@ -1316,6 +1373,7 @@ export default Plugin.define({
           let libraryId = ""
           mutate((draft) => {
             const library = createLibrary(draft, name, description)
+            if (isLinked(resource)) ensureLink(draft, resource)
             addResourceToLibrary(draft, library.id, resource.id)
             libraryId = library.id
           })
@@ -1330,6 +1388,7 @@ export default Plugin.define({
           return
         }
         mutate((draft) => {
+          if (isLinked(resource)) ensureLink(draft, resource)
           addResourceToLibrary(draft, choice, resource.id)
         })
         notify(`Added "${resource.name}" to library "${state().libraries[choice]?.name ?? choice}".`, "success")
@@ -1342,6 +1401,10 @@ export default Plugin.define({
       const resource = selectedResource()
       if (!resource) {
         notify("Select a building block first.", "info")
+        return
+      }
+      if (isLinked(resource)) {
+        notify(`"${resource.name}" was not installed through Orchestrator, so it is not updated here.`, "info")
         return
       }
       if (resource.kind === "plugin") {
@@ -1377,15 +1440,17 @@ export default Plugin.define({
       const users = agentsUsingResource(s, resource.id)
       const libraries = Object.values(s.libraries).filter((library) => library.resourceIds.includes(resource.id))
       const lines = [
-        resource.kind === "skill"
+        isLinked(resource)
+          ? "This only unlinks it. It stays on this system, nothing is deleted or uninstalled."
+          : resource.kind === "skill"
           ? `This deletes the building block from Orchestrator and removes the skill folder ~/.config/opencode/skills/${resource.skillId}/.`
           : "This deletes the building block from Orchestrator.",
       ]
       if (users.length) lines.push(`Detaches it from ${users.length} agent(s): ${users.map((agent) => agent.name).join(", ")}.`)
       else lines.push("It is not attached to any agent.")
       if (libraries.length) lines.push(`Removes it from libraries: ${libraries.map((library) => library.name).join(", ")}.`)
-      if (resource.kind === "mcp") lines.push("The MCP server is unregistered and its tools disappear from agents.")
-      if (resource.kind === "plugin") lines.push("The npm package stays installed; remove it with opencode plugin remove if needed.")
+      if (resource.kind === "mcp" && !isLinked(resource)) lines.push("The MCP server is unregistered and its tools disappear from agents.")
+      if (resource.kind === "plugin" && !isLinked(resource)) lines.push("The npm package stays installed; remove it with opencode plugin remove if needed.")
       const ok = await confirm({
         title: `Remove ${KIND_LABEL[resource.kind].toLowerCase()} "${resource.name}"?`,
         message: lines.join("\n"),
@@ -1406,6 +1471,10 @@ export default Plugin.define({
       const resource = selectedResource()
       if (!resource) {
         notify("Select a building block first.", "info")
+        return
+      }
+      if (isLinked(resource) && resource.kind !== "plugin") {
+        notify(`"${resource.name}" was not installed through Orchestrator, so it is not changed here.`, "info")
         return
       }
       if (resource.kind === "tool" && resource.manifest) {
@@ -1483,12 +1552,13 @@ export default Plugin.define({
       const options: Array<{ title: string; value: string; description?: string }> = [
         { title: "Attach to agent…", value: "attach", description: "Grant this building block to an agent" },
         { title: "Add to library…", value: "library", description: "Group it for one-click attaching" },
-        { title: "Update from source", value: "update", description: "Download the latest version and replace it" },
       ]
-      if (resource.kind === "tool") options.push({ title: "Edit description…", value: "edit" })
-      if (resource.kind === "mcp") options.push({ title: "Edit endpoint & headers…", value: "edit" })
+      const isLink = isLinked(resource)
+      if (!isLink) options.push({ title: "Update from source", value: "update", description: "Download the latest version and replace it" })
+      if (resource.kind === "tool" && !isLink) options.push({ title: "Edit description…", value: "edit" })
+      if (resource.kind === "mcp" && !isLink) options.push({ title: "Edit endpoint & headers…", value: "edit" })
       if (resource.kind === "plugin") options.push({ title: "Edit allowed tool names…", value: "edit" })
-      options.push({ title: `Remove ${KIND_LABEL[resource.kind].toLowerCase()}…`, value: "remove" })
+      options.push({ title: `${isLink ? "Unlink" : "Remove"} ${KIND_LABEL[resource.kind].toLowerCase()}…`, value: "remove" })
       const action = await selectDialog<string>({
         title: `${KIND_LABEL[resource.kind]} · ${resource.name}`,
         options,
@@ -1793,6 +1863,10 @@ export default Plugin.define({
           description: `${item.system.split(/\r?\n/).length} line(s)`,
         })
       }
+      if (tab() !== "existing" && linkTargetOf(item)) {
+        options.push({ title: "Attach to agent…", value: "attach", description: "Grant it to an agent; its files stay as they are" })
+        options.push({ title: "Add to library…", value: "library", description: "Group it for one-click attaching" })
+      }
       options.push({
         title: "Delete from system…",
         value: "delete",
@@ -1809,6 +1883,8 @@ export default Plugin.define({
         options,
       })
       if (action === "delete") await existingDelete()
+      else if (action === "attach") await resourceAttachToAgent()
+      else if (action === "library") await resourceAddToLibrary()
       else if (action === "wizard") openCleanupWizard()
       else if (action === "rescan") refreshExisting(true)
       else if (action === "prompt" && item.kind === "agent") {
@@ -2118,7 +2194,15 @@ export default Plugin.define({
       }
     }
 
+    /** Says so when the selected row is not managed by Orchestrator, where attach, edit and update have no meaning. */
+    const isForeign = (): boolean => {
+      const item = tab() === "existing" ? undefined : selectedExisting()
+      if (item) notify(`"${existingDisplayName(item)}" was not installed through Orchestrator, so this does not work here.`, "info")
+      return Boolean(item)
+    }
+
     const primaryEdit = () => {
+      if (isForeign()) return
       switch (tab()) {
         case "agents":
           void agentEditDetails()
@@ -2136,6 +2220,7 @@ export default Plugin.define({
     }
 
     const primaryDelete = () => {
+      if (selectedExisting()) return void existingDelete()
       switch (tab()) {
         case "agents":
           void agentDelete()
@@ -2155,6 +2240,7 @@ export default Plugin.define({
     }
 
     const primaryAttach = () => {
+      if (!attachable() && isForeign()) return
       switch (tab()) {
         case "agents":
           void agentAttach()
@@ -2172,11 +2258,13 @@ export default Plugin.define({
     }
 
     const primaryDetach = () => {
+      if (isForeign()) return
       if (tab() === "agents") void agentDetach()
       else if (tab() === "libraries") void libraryDetach()
     }
 
     const contextAction = () => {
+      if (selectedExisting()) return void existingMenu()
       switch (tab()) {
         case "agents":
           void agentMenu()
@@ -2248,13 +2336,13 @@ export default Plugin.define({
         { bind: "a", enabled: keys, run: shortcut(primaryAdd) },
         { bind: "i", enabled: keys, run: shortcut(() => installFromUrl()) },
         { bind: "e", enabled: keys, run: shortcut(primaryEdit) },
-        { bind: "p", enabled: keys, run: shortcut(() => (tab() === "agents" ? agentEditPrompt() : undefined)) },
+        { bind: "p", enabled: keys, run: shortcut(() => (tab() === "agents" && !isForeign() ? agentEditPrompt() : undefined)) },
         { bind: "t", enabled: keys, run: shortcut(primaryAttach) },
         { bind: "x", enabled: keys, run: shortcut(primaryDetach) },
         { bind: "d", enabled: keys, run: shortcut(primaryDelete) },
-        { bind: "s", enabled: keys, run: shortcut(() => (tab() === "agents" ? agentShare() : undefined)) },
-        { bind: "l", enabled: keys, run: shortcut(() => (KIND_BY_TAB[tab()] ? resourceAddToLibrary() : undefined)) },
-        { bind: "u", enabled: keys, run: shortcut(() => (KIND_BY_TAB[tab()] ? resourceUpdate() : undefined)) },
+        { bind: "s", enabled: keys, run: shortcut(() => (tab() === "agents" && !isForeign() ? agentShare() : undefined)) },
+        { bind: "l", enabled: keys, run: shortcut(() => (KIND_BY_TAB[tab()] && (attachable() || !isForeign()) ? resourceAddToLibrary() : undefined)) },
+        { bind: "u", enabled: keys, run: shortcut(() => (KIND_BY_TAB[tab()] && !isForeign() ? resourceUpdate() : undefined)) },
         { bind: "m", enabled: keys, run: shortcut(() => (tab() === "libraries" ? libraryMenu() : undefined)) },
         { bind: "r", enabled: keys, run: shortcut(() => (tab() === "existing" ? refreshExisting(true) : undefined)) },
         { bind: "w", enabled: keys, run: shortcut(() => (tab() === "existing" ? openCleanupWizard() : undefined)) },
@@ -2493,6 +2581,12 @@ export default Plugin.define({
           </Show>
 
           <Switch>
+            <Match when={isLinked(resource()) && resource().kind !== "plugin"}>
+              <SectionTitle>LINKED</SectionTitle>
+              <text fg={theme.text.muted} wrapMode="word">
+                Was already on this system. Orchestrator only grants it to agents; its files and config stay untouched.
+              </text>
+            </Match>
             <Match when={resource().kind === "skill"}>
               <SectionTitle>SKILL FILES</SectionTitle>
               <text fg={theme.text.muted} wrapMode="word">
@@ -2545,7 +2639,7 @@ export default Plugin.define({
 
           <SectionTitle>SOURCE</SectionTitle>
           <text fg={theme.text.muted} wrapMode="word">
-            {resource().originUrl ?? "installed locally (no update source)"}
+            {resource().originUrl ?? (isLinked(resource()) ? "already on this system" : "installed locally (no update source)")}
           </text>
           <text fg={theme.text.faint}>installed {resource().installedAt.slice(0, 10)} · updated {resource().updatedAt.slice(0, 10)}</text>
 
@@ -2561,7 +2655,7 @@ export default Plugin.define({
             <For each={users()}>{(agent) => <text fg={theme.text.muted}>• {agent.name}</text>}</For>
           </Show>
           <text marginTop={1} fg={theme.text.faint} wrapMode="word">
-            {KIND_HINT[resource().kind]}
+            {isLinked(resource()) ? "t attach to agent · l add to library · d unlink (nothing is deleted)" : KIND_HINT[resource().kind]}
           </text>
         </box>
       )
@@ -3228,6 +3322,7 @@ export default Plugin.define({
           >
             <box flexDirection="column" paddingY={0}>
               <Switch>
+                <Match when={tab() !== "existing" && selectedExisting()}>{(item) => <ExistingDetail item={item()} />}</Match>
                 <Match when={tab() === "agents"}>
                   <Show
                     when={selectedAgent()}

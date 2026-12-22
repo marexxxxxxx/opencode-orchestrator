@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Action, Args, Dialog, Reply, ToolInfo, Ui, View } from '../types'
+import type { Action, Args, Dialog, Reply, SessionTool, ToolInfo, Ui, View } from '../types'
 
 const PANE = 'orchestrator'
 const TITLE = 'Orchestrator'
@@ -29,6 +29,21 @@ async function call($: EngineInterface, cmd: string, args: Args = {}): Promise<R
     const reason = error instanceof Error ? error.message : String(error)
 
     return { ok: false, error: `Orchestrator needs Node.js 20 or newer on PATH. ${reason}` }
+  }
+}
+
+/** What only the running session knows: built-in tools and connected MCP servers. */
+async function sessionTools($: EngineInterface): Promise<Args> {
+  try {
+    const tools = (await $.tool.list()).map((tool): SessionTool => ({
+      name: tool.name,
+      description: tool.description.slice(0, 600),
+      isPlugin: Boolean(tool.registeredBy),
+    }))
+
+    return tools.length ? { sessionTools: JSON.stringify(tools) } : {}
+  } catch {
+    return {}
   }
 }
 
@@ -89,7 +104,7 @@ async function back($: EngineInterface) {
 async function act($: EngineInterface, cmd: string, args?: Args) {
   if ((await read($, ui)).isBusy) return
   await update($, ui, now => ({ ...now, isBusy: true, notice: undefined }))
-  let reply = await call($, cmd, args)
+  let reply = await call($, cmd, { ...args, ...(await sessionTools($)) })
   if (reply.ok && reply.tools) {
     try {
       await syncTools($, reply.tools)

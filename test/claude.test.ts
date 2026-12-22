@@ -29,7 +29,7 @@ const data = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {
 data.mcpServers ??= {}
 const name = args[args.indexOf("--") + 1]
 if (args[0] === "plugin" && args[1] === "list") console.log(JSON.stringify([
-  { id: "mine@shop", scope: "user", enabled: true }, { id: "corp@synced", scope: "synced", enabled: true }, { id: "orchestrator@inline", scope: "user" }, { id: "core@builtin", scope: "user" }]))
+  { id: "mine@shop", scope: "user", enabled: true, installPath: path.join(dir, "cache", "mine") }, { id: "off@shop", scope: "user", enabled: false, installPath: path.join(dir, "cache", "off") }, { id: "corp@synced", scope: "synced", enabled: true }, { id: "orchestrator@inline", scope: "user" }, { id: "core@builtin", scope: "user" }]))
 else if (args[1] === "add-json") data.mcpServers[name] = JSON.parse(fs.readFileSync(0, "utf8"))
 else if (args[1] === "remove") delete data.mcpServers[name]
 fs.writeFileSync(file, JSON.stringify(data))
@@ -175,7 +175,7 @@ test("the scan finds every kind, protects what is delivered, and deletion goes t
   write(path.join(project, ".claude", "agents", "local.md"), "---\nname: local\ntools: Read\n---\nPrompt")
   write(path.join(project, ".mcp.json"), JSON.stringify({ mcpServers: { db: { command: "db", args: ["--token", "SECRET"], env: { KEY: "SECRET" } } } }))
   const rows = (await ok("view")).view!.tabs.find((tab) => tab.id === "existing")!.rows
-  assert.deepEqual(rows.map((row) => row.title).sort(), ["core@builtin", "corp@synced", "db", "local", "mine@shop", "old", "orchestrator@inline"])
+  assert.deepEqual(rows.map((row) => row.title).sort(), ["core@builtin", "corp@synced", "db", "local", "mine@shop", "off@shop", "old", "orchestrator@inline"])
   assert.doesNotMatch(JSON.stringify(rows), /SECRET/)
   assert.deepEqual(rows.filter((row) => !row.actions.length).map((row) => row.title).sort(), ["core@builtin", "corp@synced", "orchestrator@inline"])
 
@@ -185,12 +185,83 @@ test("the scan finds every kind, protects what is delivered, and deletion goes t
   assert.ok(fs.existsSync(path.join(home, "orchestrator", "trash", slot, "old", "SKILL.md")))
 })
 
+test("each tab lists what is on the system below what Orchestrator manages", async () => {
+  await install(`${base}/demo/SKILL.md`)
+  await install("https://mcp.example.com/mcp")
+  write(path.join(home, "skills", "byhand", "SKILL.md"), "x")
+  write(path.join(home, "skills", "synced", "account", "corp", "SKILL.md"), "x")
+  write(path.join(home, "cache", "mine", "skills", "helper", "SKILL.md"), "x")
+  write(path.join(home, "cache", "mine", "agents", "bot.md"), "---\nname: bot\n---\nx")
+  write(path.join(home, "cache", "off", "skills", "hidden", "SKILL.md"), "x")
+  write(path.join(home, "commands", "deploy.md"), "Deploy")
+  write(path.join(project, ".mcp.json"), JSON.stringify({ mcpServers: { "my db": { command: "db" } } }))
+  const tool = (name: string, isPlugin = false) => ({ name, description: name, isPlugin })
+  const sessionTools = JSON.stringify([tool("Read"), tool("mcp__easel__chart", true), tool("mcp__orchestrator__echo", true), tool("mcp__my_db__query"), tool("mcp__claude_ai_Mail__send"), tool("mcp__example__find")])
+  const { tabs } = (await ok("view", { sessionTools })).view!
+  const rows = (id: string) => tabs.find((tab) => tab.id === id)!.rows
+  const listed = (id: string) => rows(id).map((row) => `${row.title} (${row.tag ?? ""})`)
+  assert.deepEqual(listed("skills"), ["demo ()", "byhand (user)", "corp (synced)", "deploy (command · user)", "mine:helper (plugin)"])
+  assert.deepEqual(listed("agents"), ["mine:bot (plugin)"])
+  assert.deepEqual(listed("tools"), ["mcp__easel__chart (plugin)", "Read (built-in)"])
+  assert.deepEqual(listed("mcp"), ["example ()", "my db (project)", "Mail (claude.ai)"])
+  assert.match(rows("mcp")[0].detail.join("\n"), /1 tool in this session: find/)
+  assert.match(rows("mcp")[1].detail.join("\n"), /1 tool in this session: query/)
+  assert.ok(listed("plugins").includes("mine@shop (user)"))
+  assert.deepEqual(rows("skills").filter((row) => !row.actions.some((action) => action.isDanger)).map((row) => row.title), ["corp", "mine:helper"])
+
+  const reply = await run("existing.remove", { item: `skill:${path.join(home, "cache", "mine", "skills", "helper")}` }, project)
+  assert.ok(!reply.ok && /Comes with the plugin/.test(reply.error))
+})
+
+test("what is on the system can be attached, and unlinking never deletes it", async () => {
+  const byhand = path.join(home, "skills", "byhand", "SKILL.md")
+  write(byhand, "---\nname: byhand\ndescription: Mine\n---\nx")
+  write(path.join(home, "skills", "manual", "SKILL.md"), "---\ndisable-model-invocation: true\n---\nx")
+  write(path.join(home, "skills", "synced", "account", "corp", "SKILL.md"), "x")
+  write(path.join(home, "cache", "mine", "skills", "helper", "SKILL.md"), "x")
+  write(path.join(home, ".claude.json"), JSON.stringify({ mcpServers: { "my db": { command: "db" } } }))
+  const sessionTools = JSON.stringify([{ name: "mcp__claude_ai_Mail__send" }, { name: "mcp__easel__chart", isPlugin: true }, { name: "Monitor" }, { name: "Read" }].map((tool) => ({ description: "", isPlugin: false, ...tool })))
+  await ok("agent.create", { name: "Planner" })
+  await ok("library.create", { name: "Kit" })
+  const tab = async (id: string) => (await ok("view", { sessionTools })).view!.tabs.find((one) => one.id === id)!.rows
+  const offered = (await tab("agents"))[0].actions.find((action) => action.key === "attach")!.dialog!
+  assert.ok(offered.kind === "menu")
+  const ids = offered.actions.map((action) => action.key.replace("linked//", "")).filter((key) => !key.startsWith("library:"))
+  assert.deepEqual(ids.sort(), ["mcp:claude_ai_Mail", "mcp:my db", "skill:anthropic-skills:corp", "skill:byhand", "skill:mine:helper", "tool:Monitor", "tool:mcp__easel__chart"])
+
+  for (const id of ids.filter((id) => id !== "skill:mine:helper")) await ok("agent.attach", { agent: "planner", block: id.replace(":", ":linked//"), sessionTools })
+  await ok("library.toggle", { library: "kit", block: "skill:linked//mine:helper", sessionTools })
+  await ok("agent.attach", { agent: "planner", library: "kit" })
+  const { data } = agent("planner")
+  assert.deepEqual((data.skills as string[]).sort(), ["anthropic-skills:corp", "byhand", "mine:helper"])
+  for (const tool of ["mcp__claude_ai_Mail__*", "mcp__my_db__*", "mcp__easel__chart", "Monitor", "ToolSearch"]) assert.ok((data.tools as string[]).includes(tool), tool)
+  const skills = await tab("skills")
+  assert.deepEqual(skills.filter((row) => row.title === "byhand").map((row) => row.tag), ["linked"])
+  assert.ok(!skills.find((row) => row.title === "manual")!.actions.some((action) => action.key === "attach"))
+
+  const shared = lines((await ok("agent.share", { agent: "planner" })).dialog)
+  assert.match(shared, /Not included.*byhand/)
+  assert.deepEqual(parseBundleText(fs.readFileSync(shared.match(/Bundle: (.+)/)![1], "utf8")).resources, [])
+
+  for (const id of ["skill:linked//byhand", "mcp:linked//my db"]) {
+    assert.ok(!(await run("block.update", { block: id }, project)).ok)
+    await ok("block.remove", { block: id })
+  }
+  assert.ok(fs.existsSync(byhand))
+  assert.doesNotMatch(fs.readFileSync(path.join(home, "calls.log"), "utf8"), /mcp (remove|add)/)
+  assert.ok(!(agent("planner").data.skills as string[]).includes("byhand"))
+
+  await ok("agent.attach", { agent: "planner", block: "skill:linked//byhand" })
+  await ok("existing.remove", { item: `skill:${path.dirname(byhand)}` })
+  assert.ok(!(agent("planner").data.skills as string[]).includes("byhand"))
+})
+
 test("cleanup walks the items, remembers what was kept and finishes", async () => {
   write(path.join(home, "skills", "a", "SKILL.md"), "x")
   write(path.join(home, "skills", "b", "SKILL.md"), "x")
-  assert.match((await ok("cleanup.next")).dialog!.title, /3 undecided/)
+  assert.match((await ok("cleanup.next")).dialog!.title, /4 undecided/)
   await ok("cleanup.keep", { item: `skill:${path.join(home, "skills", "a")}` })
-  assert.match((await ok("cleanup.delete", { item: `skill:${path.join(home, "skills", "b")}` })).dialog!.title, /1 undecided · 1 kept · 1 deleted/)
+  assert.match((await ok("cleanup.delete", { item: `skill:${path.join(home, "skills", "b")}` })).dialog!.title, /2 undecided · 1 kept · 1 deleted/)
   const done = await ok("cleanup.keepAll")
   assert.equal(done.dialog, undefined)
   assert.equal(done.view!.isCleanupDone, true)

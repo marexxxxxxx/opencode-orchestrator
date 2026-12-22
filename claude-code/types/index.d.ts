@@ -50,6 +50,9 @@ export type View = { tabs: Tab[]; isCleanupDone: boolean }
 
 export type ToolInfo = { name: string; description: string; input: { [key: string]: unknown } }
 
+/** A tool of the running session, sent along as JSON in the argument `sessionTools`. */
+export type SessionTool = { name: string; description: string; isPlugin: boolean }
+
 export type Reply =
   | { ok: true; message?: string; view?: View; dialog?: Dialog; tools?: ToolInfo[]; content?: string }
   | { ok: false; error: string }

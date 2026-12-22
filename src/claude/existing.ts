@@ -1,6 +1,7 @@
 import fs from "node:fs"
 import path from "node:path"
 import { parseFrontmatter, prettyPath } from "../shared/existing.ts"
+import { withoutLinks, type LinkTarget } from "../shared/links.ts"
 import { nowIso, orchestratorDir, type State } from "../shared/state.ts"
 import { PLUGIN_NAME, isManaged } from "./agents.ts"
 import { HostError, claudeDir, claudeJsonPath, readJson, readText, runClaude, writeAtomic } from "./host.ts"
@@ -15,6 +16,8 @@ export interface ClaudeItem {
   isManaged: boolean
   /** Why it cannot be deleted here. */
   protectedBy?: string
+  /** What an agent gets when it is attached. */
+  link?: LinkTarget
   /** File or folder to move to the trash (agents, skills, commands). */
   target?: string
   /** Directory the claude CLI has to run in for this scope. */
@@ -68,12 +71,19 @@ function text(value: unknown): string {
   return value === undefined || value === null ? "" : String(value)
 }
 
-function scanMarkdown(kind: "agent" | "command", root: string, scope: string): ClaudeItem[] {
+/** Comes with a plugin or from claude.ai: shown, but not removable on its own. */
+interface Delivery {
+  /** Put before the name, as Claude Code does: "plugin:skill". */
+  prefix: string
+  protectedBy: string
+}
+
+function scanMarkdown(kind: "agent" | "command", root: string, scope: string, delivery?: Delivery): ClaudeItem[] {
   return markdownFiles(root).map((rel) => {
     const file = path.join(root, rel)
     const raw = readText(file) ?? ""
     const { data, body } = parseFrontmatter(raw)
-    const name = (kind === "agent" && text(data.name)) || rel.replace(/\.md$/, "").split(path.sep).join(":")
+    const name = (delivery?.prefix ?? "") + ((kind === "agent" && text(data.name)) || rel.replace(/\.md$/, "").split(path.sep).join(":"))
     const detail = [`${prettyPath(file)} (${scope})`]
     if (data.description) detail.push(text(data.description))
     if (kind === "agent") {
@@ -89,35 +99,63 @@ function scanMarkdown(kind: "agent" | "command", root: string, scope: string): C
     const prompt = body.trim()
     detail.push("", kind === "agent" ? "System prompt:" : "Prompt:", prompt.slice(0, MAX_PROMPT) || "(empty)")
     if (prompt.length > MAX_PROMPT) detail.push(`… ${prompt.length - MAX_PROMPT} more characters in the file`)
-    return { key: `${kind}:${file}`, kind, name, scope, detail, target: file, isManaged: kind === "agent" && isManaged(raw) }
+    // Claude Code runs commands as skills.
+    const link: LinkTarget | undefined = kind === "command" ? { kind: "skill", name, description: text(data.description) || undefined } : undefined
+    return { key: `${kind}:${file}`, link, kind, name, scope, detail, target: file, isManaged: !delivery && kind === "agent" && isManaged(raw), protectedBy: delivery?.protectedBy }
   })
 }
 
-function scanSkills(root: string, scope: string, state: State): ClaudeItem[] {
+function scanSkills(root: string, scope: string, state: State, delivery?: Delivery): ClaudeItem[] {
   const managed = new Set(Object.values(state.resources).map((resource) => resource.skillId))
   return listDir(root).flatMap((entry): ClaudeItem[] => {
-    // "synced" holds skills claude.ai or the organization delivers; a deletion would come back.
+    // "synced" holds skills claude.ai or the organization delivers, see syncedSkills.
     if (entry.name.startsWith(".") || entry.name === "synced") return []
     const dir = path.join(root, entry.name)
     if (!isFile(path.join(dir, "SKILL.md"))) return []
     const { data } = parseFrontmatter(readText(path.join(dir, "SKILL.md")) ?? "")
+    const name = (delivery?.prefix ?? "") + entry.name
+    // Claude Code does not preload such a skill into an agent.
+    const isUserOnly = data["disable-model-invocation"] === true || data["disable-model-invocation"] === "true"
     const isPlugin = isFile(path.join(dir, ".claude-plugin", "plugin.json"))
     return [
       {
         key: `skill:${dir}`,
         kind: "skill",
-        name: entry.name,
+        name,
+        link: isUserOnly ? undefined : { kind: "skill", name: scope === "synced" ? `anthropic-skills:${name}` : name, description: text(data.description) || undefined },
         scope,
         target: dir,
+        protectedBy: delivery?.protectedBy,
         isManaged: scope === "user" && managed.has(entry.name),
         detail: [
-          `${prettyPath(dir)} (${scope})${entry.isSymbolicLink() ? " · symlink, only the link is removed" : ""}`,
+          `${prettyPath(dir)} (${scope})${entry.isSymbolicLink() && !delivery ? " · symlink, only the link is removed" : ""}`,
+          ...(isUserOnly ? ["Only you can start it (disable-model-invocation), so it cannot be attached to agents."] : []),
           ...(isPlugin ? ["Also loads as a plugin."] : []),
           ...(data.description ? ["", text(data.description)] : []),
         ],
       },
     ]
   })
+}
+
+/** skills/synced/<account>/<skill>: a deletion would come back with the next sync. */
+function syncedSkills(state: State): ClaudeItem[] {
+  const root = path.join(claudeDir(), "skills", "synced")
+  const delivery = { prefix: "", protectedBy: "Delivered by claude.ai or your organization, not removable here." }
+  return listDir(root).flatMap((entry) => (entry.name.startsWith(".") ? [] : scanSkills(path.join(root, entry.name), "synced", state, delivery)))
+}
+
+/** Skills, agents and commands an enabled plugin brings along. */
+function pluginContents(plugin: Record<string, unknown>, state: State): ClaudeItem[] {
+  const root = text(plugin.installPath)
+  if (!root || plugin.enabled === false) return []
+  const name = text(plugin.id).split("@")[0]
+  const delivery = { prefix: `${name}:`, protectedBy: `Comes with the plugin ${text(plugin.id)}.` }
+  return [
+    ...scanMarkdown("agent", path.join(root, "agents"), "plugin", delivery),
+    ...scanSkills(path.join(root, "skills"), "plugin", state, delivery),
+    ...scanMarkdown("command", path.join(root, "commands"), "plugin", delivery),
+  ]
 }
 
 /** Names of env variables and headers only: their values are credentials. */
@@ -164,6 +202,7 @@ function scanMcp(cwd: string, state: State): ClaudeItem[] {
       key: `mcp:${source.scope}:${source.cwd ?? ""}:${name}`,
       kind: "mcp",
       name,
+      link: { kind: "mcp", name, description: `MCP server (${source.scope})` },
       scope: source.scope,
       cwd: source.cwd,
       isManaged: source.scope === "user" && Boolean(state.resources[`mcp:${name}`]),
@@ -175,7 +214,9 @@ function scanMcp(cwd: string, state: State): ClaudeItem[] {
 function scanPlugins(cwd: string, state: State): ClaudeItem[] {
   const parsed: unknown = JSON.parse(runClaude(["plugin", "list", "--json"], { cwd }))
   if (!Array.isArray(parsed)) return []
-  return parsed.filter(isRecord).map((plugin): ClaudeItem => {
+  const plugins = parsed.filter(isRecord)
+  const contents = plugins.flatMap((plugin) => pluginContents(plugin, state))
+  const items = plugins.map((plugin): ClaudeItem => {
     const id = text(plugin.id)
     const scope = text(plugin.scope) || "user"
     let protectedBy: string | undefined
@@ -198,14 +239,19 @@ function scanPlugins(cwd: string, state: State): ClaudeItem[] {
       ],
     }
   })
+  // The same plugin can be installed in more than one scope.
+  return [...items, ...new Map(contents.map((item) => [item.key, item])).values()]
 }
 
-export function scanClaude(state: State, cwd: string): { items: ClaudeItem[]; warnings: string[] } {
+export function scanClaude(fullState: State, cwd: string): { items: ClaudeItem[]; warnings: string[] } {
+  // A linked item is still not managed by Orchestrator.
+  const state = withoutLinks(fullState)
   const warnings: string[] = []
   const user = claudeDir()
   const items = [
     ...scanMarkdown("agent", path.join(user, "agents"), "user"),
     ...scanSkills(path.join(user, "skills"), "user", state),
+    ...syncedSkills(state),
     ...scanMarkdown("command", path.join(user, "commands"), "user"),
   ]
   for (const dir of projectDirs(cwd)) {
